@@ -7,25 +7,40 @@ from pathlib import Path
 from PIL import Image
 
 from .ocr import BibOCR, quad_to_bbox
-from .face_detection import FaceDetector, associate_faces_with_bibs
-from .gallery import RunnerGallery
+from collections import Counter
+
+from .association import associate_people_with_bibs
+from .face_detection import FaceDetector
+from .gallery import RunnerGallery, body_embedding, face_embedding
 from .metadata import write_bib_numbers_to_metadata, cleanup_artifacts
 
 
 class BibRecognitionProcessor:
     """Main processor for race bib recognition"""
 
-    def __init__(self, min_face_confidence=0.8, min_bib_confidence=0.5, bib_range=None):
+    def __init__(self, min_face_confidence=0.8, min_bib_confidence=0.5, bib_range=None,
+                 use_reid=True, min_person_confidence=0.6,
+                 face_match_threshold=0.4, body_match_threshold=0.3):
         """
         Initialize the processor
 
         Args:
             min_face_confidence: Minimum confidence for face detection (default: 0.8)
-            min_bib_confidence: Minimum confidence for bib OCR (default: 0.6)
+            min_bib_confidence: Minimum confidence for bib OCR (default: 0.5)
             bib_range: Range of values for bibs to be considered for adding (in numbers)
+            use_reid: Detect people and use body ReID as a matching fallback (default: True)
+            min_person_confidence: Minimum confidence for person detection (default: 0.6)
+            face_match_threshold: Max face embedding distance for a gallery match (default: 0.4)
+            body_match_threshold: Max body ReID distance for a gallery match (default: 0.3)
         """
         self.face_detector = FaceDetector()
-        self.gallery = RunnerGallery(threshold=0.4)
+        self.use_reid = use_reid
+        self.min_person_confidence = min_person_confidence
+        if use_reid:
+            from .person_reid import PersonDetector, ReIDEmbedder
+            self.person_detector = PersonDetector(min_confidence=min_person_confidence)
+            self.reid_embedder = ReIDEmbedder()
+        self.gallery = RunnerGallery(threshold=face_match_threshold, body_threshold=body_match_threshold)
         self.min_face_confidence = min_face_confidence
         self.min_bib_confidence = min_bib_confidence
         self.ocr = BibOCR(bib_range=[int(bib_range.split("-")[0]), int(bib_range.split("-")[1])] if bib_range else None,
@@ -53,6 +68,13 @@ class BibRecognitionProcessor:
         # Detect faces
         faces = self.face_detector.detect_faces(img)
 
+        # Detect people and extract body ReID embeddings
+        people = []
+        if self.use_reid:
+            people = self.person_detector.detect(img)
+            for person, emb in zip(people, self.reid_embedder.embed(img, [p['bbox'] for p in people])):
+                person['embedding'] = emb
+
         # Extract and refine bib numbers from OCR results
         bib_boxes = []
         for quad_box, label, confidence in zip(ocr_result['quad_boxes'], ocr_result['labels'], ocr_result['confidences']):
@@ -78,41 +100,34 @@ class BibRecognitionProcessor:
                 if refined_number and refined_number != bib['original_number']:
                     bib['number'] = refined_number
 
-        # Associate faces with bib numbers
-        associations = associate_faces_with_bibs(
+        # Associate faces, people and bib numbers into runner records
+        associations = associate_people_with_bibs(
             faces,
+            people,
             bib_boxes,
             img.width,
             img.height,
-            self.min_face_confidence,
-            self.min_bib_confidence
+            min_face_confidence=self.min_face_confidence,
+            min_bib_confidence=self.min_bib_confidence,
+            min_person_confidence=self.min_person_confidence,
         )
 
         # Identify runners from gallery using batch operation (unless skipped for batch processing)
-        if skip_gallery_ops:
-            identifications = []
-        else:
-            embeddings = [assoc['face']['embedding'] for assoc in associations if assoc['face']['embedding'] is not None]
-
-            if embeddings:
-                # Batch identify all faces at once
-                gallery_results = self.gallery.identify_runner(embeddings)
-
-                # Build identifications with results
-                identifications = []
-                result_idx = 0
-                for assoc in associations:
-                    if assoc['face']['embedding'] is not None:
-                        bib_from_gallery, distance = gallery_results[result_idx]
-                        identifications.append({
-                            'face_bbox': assoc['face']['bbox'],
-                            'bib_from_ocr': assoc['bib_number'],
-                            'bib_from_gallery': bib_from_gallery,
-                            'match_distance': distance
-                        })
-                        result_idx += 1
-            else:
-                identifications = []
+        identifications = []
+        if not skip_gallery_ops and associations:
+            gallery_results = self.gallery.identify_runner_fused(
+                [face_embedding(a) for a in associations],
+                [body_embedding(a) for a in associations],
+            )
+            for assoc, (bib_from_gallery, score, source) in zip(associations, gallery_results):
+                identifications.append({
+                    'face_bbox': assoc['face']['bbox'] if assoc['face'] else None,
+                    'person_bbox': assoc['person']['bbox'] if assoc['person'] else None,
+                    'bib_from_ocr': assoc['bib_number'],
+                    'bib_from_gallery': bib_from_gallery,
+                    'match_distance': score,
+                    'match_source': source,
+                })
 
         return {
             'image': img,
@@ -184,41 +199,42 @@ class BibRecognitionProcessor:
             print(f"Adding {len(all_associations)} face-bib associations to gallery...")
             self.gallery.add_associations(all_associations)
 
-        # Retroactive identification pass - identify all unidentified faces in one batch
+        # Retroactive identification pass - identify all unidentified runners in one batch
+        match_sources = Counter()
         if self.gallery.get_runner_count() > 0:
             print(f"\n{'='*60}")
             print("RETROACTIVE IDENTIFICATION PASS")
             print(f"{'='*60}")
 
-            # Collect all unidentified faces across all results for batch processing
-            unidentified_faces = []
-            face_to_assoc_map = []  # Maps batch result index to (result_idx, assoc_idx)
+            # Collect all unidentified runners (face and/or body) across all results
+            unidentified_faces, unidentified_bodies = [], []
+            record_map = []  # batch index -> (result_idx, assoc_idx)
 
             for result_idx, result in enumerate(all_results):
                 for assoc_idx, assoc in enumerate(result['associations']):
-                    if not assoc['bib_number'] and assoc['face']['embedding']:
-                        unidentified_faces.append(assoc['face']['embedding'])
-                        face_to_assoc_map.append((result_idx, assoc_idx))
+                    fe, be = face_embedding(assoc), body_embedding(assoc)
+                    if not assoc['bib_number'] and (fe is not None or be is not None):
+                        unidentified_faces.append(fe)
+                        unidentified_bodies.append(be)
+                        record_map.append((result_idx, assoc_idx))
 
-            # Batch identify all unidentified faces at once
-            if unidentified_faces:
-                print(f"Identifying {len(unidentified_faces)} unidentified faces...")
-                gallery_results = self.gallery.identify_runner(unidentified_faces)
+            if record_map:
+                print(f"Identifying {len(record_map)} unidentified runners...")
+                gallery_results = self.gallery.identify_runner_fused(unidentified_faces, unidentified_bodies)
 
-                # Update associations with batch results
-                matches_found = 0
-                for i, (bib_from_gallery, distance) in enumerate(gallery_results):
+                for (result_idx, assoc_idx), (bib_from_gallery, score, source) in zip(record_map, gallery_results):
                     if bib_from_gallery:
-                        result_idx, assoc_idx = face_to_assoc_map[i]
                         assoc = all_results[result_idx]['associations'][assoc_idx]
                         assoc['bib_number'] = bib_from_gallery
                         assoc['retroactive_match'] = True
-                        assoc['match_distance'] = distance
-                        matches_found += 1
+                        assoc['match_distance'] = score
+                        assoc['match_source'] = source
+                        match_sources[source] += 1
 
-                print(f"  ✓ Found {matches_found} retroactive matches")
+                breakdown = ', '.join(f"{k}: {v}" for k, v in sorted(match_sources.items())) or 'none'
+                print(f"  ✓ Found {sum(match_sources.values())} retroactive matches ({breakdown})")
             else:
-                print("  ✓ No unidentified faces to process")
+                print("  ✓ No unidentified runners to process")
 
         # Write metadata to images
         metadata_written = 0
@@ -279,6 +295,8 @@ class BibRecognitionProcessor:
         print(f"Metadata written: {metadata_written}")
         print(f"Known runners: {self.gallery.get_runner_count()}")
         print(f"Unknown runners: {self.gallery.get_unknown_runner_count()}")
+        if match_sources:
+            print(f"Retroactive matches by source: {dict(match_sources)}")
         if errors:
             print(f"Errors: {len(errors)}")
 
@@ -288,5 +306,6 @@ class BibRecognitionProcessor:
             'images_total': len(image_files),
             'metadata_written': metadata_written,
             'runners_identified': self.gallery.get_runner_count(),
+            'retroactive_matches': dict(match_sources),
             'errors': errors
         }

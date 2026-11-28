@@ -1,0 +1,42 @@
+name: Architecture doc
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+jobs:
+  architecture-doc-updated:
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'skip-arch-doc') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Require docs/ARCHITECTURE.md update when pipeline code changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          changed=$(git diff --name-only "$BASE_SHA"..."$HEAD_SHA")
+          echo "Changed files:"; echo "$changed"
+          if echo "$changed" | grep -qE '^(main\.py|src/|scripts/)'; then
+            if ! echo "$changed" | grep -qx 'docs/ARCHITECTURE.md'; then
+              echo "::error file=docs/ARCHITECTURE.md::Pipeline code changed but docs/ARCHITECTURE.md was not updated. Update the diagrams, or add the 'skip-arch-doc' label if this change has no architectural impact."
+              exit 1
+            fi
+          fi
+          echo "Architecture doc check passed."
+
+  tests:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Unit tests (no model downloads)
+        # Unit tests only need numpy/scipy/scikit-learn; avoid installing torch/CUDA wheels in CI.
+        run: uv run --no-project --with pytest --with numpy --with scipy --with scikit-learn pytest -q

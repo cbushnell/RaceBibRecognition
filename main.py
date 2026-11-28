@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).parent / 'src'))
 from bib_recognition.processor import BibRecognitionProcessor
 
 
-def main():
+def main(argv=None):
     """Main entry point for the application"""
     parser = argparse.ArgumentParser(
         description='Process race photos to detect and tag bib numbers',
@@ -26,6 +26,7 @@ Examples:
   %(prog)s /path/to/photos
   %(prog)s /path/to/photos --no-metadata
   %(prog)s /path/to/photos --min-face-confidence 0.9
+  %(prog)s /path/to/photos --no-reid
         """
     )
 
@@ -46,7 +47,34 @@ Examples:
         '--min-bib-confidence',
         type=float,
         default=0.5,
-        help='Minimum confidence for bib OCR (default: 0.6)'
+        help='Minimum confidence for bib OCR (default: 0.5)'
+    )
+
+    parser.add_argument(
+        '--no-reid',
+        action='store_true',
+        help='Disable person detection / body ReID fallback (face-only matching)'
+    )
+
+    parser.add_argument(
+        '--min-person-confidence',
+        type=float,
+        default=0.6,
+        help='Minimum confidence for person (body) detection (default: 0.6)'
+    )
+
+    parser.add_argument(
+        '--face-match-threshold',
+        type=float,
+        default=0.4,
+        help='Max face embedding cosine distance for a gallery match (default: 0.4)'
+    )
+
+    parser.add_argument(
+        '--body-match-threshold',
+        type=float,
+        default=0.3,
+        help='Max body ReID cosine distance for a gallery match (default: 0.3)'
     )
 
     parser.add_argument(
@@ -81,7 +109,7 @@ Examples:
     )
     
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     start_time = datetime.now()
 
@@ -101,7 +129,11 @@ Examples:
     processor = BibRecognitionProcessor(
         min_face_confidence=args.min_face_confidence,
         min_bib_confidence=args.min_bib_confidence,
-        bib_range=args.bib_range
+        bib_range=args.bib_range,
+        use_reid=not args.no_reid,
+        min_person_confidence=args.min_person_confidence,
+        face_match_threshold=args.face_match_threshold,
+        body_match_threshold=args.body_match_threshold,
     )
 
     # Process directory
