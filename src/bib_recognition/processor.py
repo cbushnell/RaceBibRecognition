@@ -1,18 +1,41 @@
 """
-Main processing pipeline for race bib recognition
+Main processing pipeline for race bib recognition.
+
+Stages (all directories in a run share one gallery unless the caller resets it):
+    1. detect    per image: OCR (+refine), faces, people + body ReID -> pixel-free record,
+                 served from / stored to the per-folder detection cache
+    2. associate per image: runner records from cached detections with current thresholds
+    3. match     gallery from OCR-associated runners, then iterative retroactive rounds
+    4. metadata  IPTC keywords per image; cache entries re-stamped after the write
+
+Only one decoded image is alive at a time; results hold boxes, text and float32 embeddings.
 """
 
-import os
+from collections import Counter
 from pathlib import Path
+
+import numpy as np
 from PIL import Image
 
-from .ocr import BibOCR, quad_to_bbox
-from collections import Counter
-
 from .association import associate_people_with_bibs
-from .face_detection import FaceDetector
+from .cache import DetectionCache, config_hash
+from .device import apply_torch_budget, cuda_available, is_out_of_memory, plan_vram_budget
+from .face_detection import FACE_MODEL_ID, FaceDetector
 from .gallery import RunnerGallery, body_embedding, face_embedding
-from .metadata import write_bib_numbers_to_metadata, cleanup_artifacts
+from .matching import run_match_rounds
+from .memory import NullMonitor, release_gpu_memory, release_host_memory
+from .metadata import cleanup_artifacts, write_bib_numbers_to_metadata
+from .ocr import DEFAULT_CANVAS_SIZE, OCR_MODEL_ID, BibOCR, quad_to_bbox
+from .results import exif_orientation, final_bibs, list_images
+
+MIN_OCR_CANVAS = 1280
+
+
+def parse_bib_range(bib_range):
+    if not bib_range:
+        return None
+    start, end = (int(v) for v in bib_range.split("-"))
+    return [start, end]
 
 
 class BibRecognitionProcessor:
@@ -20,292 +43,347 @@ class BibRecognitionProcessor:
 
     def __init__(self, min_face_confidence=0.8, min_bib_confidence=0.5, bib_range=None,
                  use_reid=True, min_person_confidence=0.6,
-                 face_match_threshold=0.4, body_match_threshold=0.3):
+                 face_match_threshold=0.4, body_match_threshold=0.3,
+                 max_rounds=3, promote_face_score=0.75, promote_body_score=0.5,
+                 ocr_canvas_size=DEFAULT_CANVAS_SIZE, max_vram_gb=None, half_precision=False,
+                 use_cache=True, rebuild_cache=False, monitor=None):
         """
-        Initialize the processor
-
         Args:
             min_face_confidence: Minimum confidence for face detection (default: 0.8)
             min_bib_confidence: Minimum confidence for bib OCR (default: 0.5)
-            bib_range: Range of values for bibs to be considered for adding (in numbers)
+            bib_range: "start-end" range of bib numbers to consider
             use_reid: Detect people and use body ReID as a matching fallback (default: True)
             min_person_confidence: Minimum confidence for person detection (default: 0.6)
-            face_match_threshold: Max face embedding distance for a gallery match (default: 0.4)
-            body_match_threshold: Max body ReID distance for a gallery match (default: 0.3)
+            face_match_threshold / body_match_threshold: max gallery match distances
+            max_rounds: retroactive matching rounds (1 = single pass)
+            promote_face_score / promote_body_score: max normalized score to add a retroactive
+                match's embeddings to the gallery for the next round
+            ocr_canvas_size: EasyOCR detector canvas (main per-image VRAM lever)
+            max_vram_gb: VRAM budget in GB; None = auto (free VRAM minus 10%); ignored without CUDA
+            half_precision: fp16 autocast for the person detector and ReID on CUDA
+            use_cache / rebuild_cache: per-folder detection cache behaviour
+            monitor: memory.MemoryMonitor (optional)
         """
-        self.face_detector = FaceDetector()
+        self.monitor = monitor or NullMonitor()
+        self.stats = Counter()
+
+        self.vram_budget = plan_vram_budget(max_vram_gb) if cuda_available() else None
+        if self.vram_budget is not None:
+            apply_torch_budget(self.vram_budget)
+            print(f"VRAM budget: {self.vram_budget.describe()}")
+
+        self.face_detector = FaceDetector(vram_budget=self.vram_budget)
         self.use_reid = use_reid
+        self.match_with_reid = use_reid  # can be switched off to re-match the same detections face-only
         self.min_person_confidence = min_person_confidence
         if use_reid:
-            from .person_reid import PersonDetector, ReIDEmbedder
-            self.person_detector = PersonDetector(min_confidence=min_person_confidence)
-            self.reid_embedder = ReIDEmbedder()
+            from .person_reid import PERSON_MODEL_ID, REID_MODEL_ID, PersonDetector, ReIDEmbedder
+            self.person_detector = PersonDetector(half_precision=half_precision)
+            self.reid_embedder = ReIDEmbedder(half_precision=half_precision)
+            reid_models = [PERSON_MODEL_ID, REID_MODEL_ID]
+        else:
+            reid_models = []
+
         self.gallery = RunnerGallery(threshold=face_match_threshold, body_threshold=body_match_threshold)
         self.min_face_confidence = min_face_confidence
         self.min_bib_confidence = min_bib_confidence
-        self.ocr = BibOCR(bib_range=[int(bib_range.split("-")[0]), int(bib_range.split("-")[1])] if bib_range else None,
-                          min_bib_confidence=self.min_bib_confidence)
+        self.bib_range = parse_bib_range(bib_range)
+        self.ocr = BibOCR(bib_range=self.bib_range, min_bib_confidence=min_bib_confidence,
+                          canvas_size=ocr_canvas_size)
 
+        self.max_rounds = max_rounds
+        self.promote_face_score = promote_face_score
+        self.promote_body_score = promote_body_score
 
-    def process_image(self, image_path, refine_bibs=True, skip_gallery_ops=False):
-        """
-        Process a single image to detect faces and bib numbers
+        self.use_cache = use_cache
+        self.rebuild_cache = rebuild_cache
+        # Everything that changes detection output; matching thresholds are deliberately excluded.
+        self.cache_digest = config_hash(
+            models=[OCR_MODEL_ID, FACE_MODEL_ID, *reid_models],
+            bib_range=self.bib_range, min_bib_confidence=min_bib_confidence,
+            ocr_canvas_size=ocr_canvas_size, half_precision=half_precision and cuda_available(),
+            refine=True,
+        )
 
-        Args:
-            image_path: Path to the image file
-            refine_bibs: Whether to refine bib numbers by upscaling (default: True)
-            skip_gallery_ops: Skip gallery identification (used for batch processing, default: False)
+    # ------------------------------------------------------------------ stage 1: detection
 
-        Returns:
-            Dictionary with processing results
-        """
-        # Load image
+    def _detect_once(self, image_path, refine_bibs, canvas_size):
         img = Image.open(image_path)
+        orientation = exif_orientation(img)
+        img.load()
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        width, height = img.size
+        pixels = np.asarray(img)
+        img = Image.fromarray(pixels)  # shares the array's buffer: one full-resolution copy in memory
 
-        # Run OCR to detect bib numbers
-        ocr_result = self.ocr.detect_text_regions(img)
+        with self.monitor.stage("ocr"):
+            ocr_result = self.ocr.detect_text_regions(pixels, canvas_size=canvas_size)
+        release_gpu_memory()  # drop cached blocks from the largest activation before other models run
 
-        # Detect faces
-        faces = self.face_detector.detect_faces(img)
+        bib_boxes = []
+        for quad, label, conf in zip(ocr_result['quad_boxes'], ocr_result['labels'], ocr_result['confidences']):
+            if label.isdigit():
+                bbox = [int(v) for v in quad_to_bbox(quad)]
+                bib_boxes.append({'number': label, 'original_number': label, 'bbox': bbox,
+                                  'size': max(bbox[2], bbox[3]), 'confidence': float(conf)})
 
-        # Detect people and extract body ReID embeddings
+        if refine_bibs and bib_boxes:
+            with self.monitor.stage("refine"):
+                for bib in bib_boxes:
+                    refined = self.ocr.refine_bib_number(img, bib['bbox'], bib['original_number'], bib['confidence'])
+                    if refined and refined != bib['original_number']:
+                        bib['number'] = refined
+
+        with self.monitor.stage("faces"):
+            faces = self.face_detector.detect_faces(pixels)
+
         people = []
         if self.use_reid:
-            people = self.person_detector.detect(img)
-            for person, emb in zip(people, self.reid_embedder.embed(img, [p['bbox'] for p in people])):
-                person['embedding'] = emb
+            with self.monitor.stage("people"):
+                people = self.person_detector.detect(img)
+            with self.monitor.stage("reid"):
+                for person, emb in zip(people, self.reid_embedder.embed(img, [p['bbox'] for p in people])):
+                    person['embedding'] = emb
 
-        # Extract and refine bib numbers from OCR results
-        bib_boxes = []
-        for quad_box, label, confidence in zip(ocr_result['quad_boxes'], ocr_result['labels'], ocr_result['confidences']):
-            if label.isdigit():
-                bbox = quad_to_bbox(quad_box)
-                bib_size = max(bbox[2], bbox[3])
+        del img, pixels
+        return {
+            'image_path': str(image_path),
+            'width': width,
+            'height': height,
+            'exif_orientation': orientation,
+            'faces': faces,
+            'people': people,
+            'bib_boxes': bib_boxes,
+            'ocr_labels': [str(label) for label in ocr_result['labels']],
+        }
 
-                bib_boxes.append({
-                    'number': label,
-                    'bbox': bbox,
-                    'original_number': label,
-                    'size': bib_size,
-                    'confidence': confidence
-                })
+    def detect(self, image_path, refine_bibs=True):
+        """
+        Detect everything in one image and return a pixel-free record.
 
-        # Refine bib numbers if requested
-        if refine_bibs and len(bib_boxes) > 0:
-            for bib in bib_boxes:
-                refined_number = self.ocr.refine_bib_number(
-                    img, bib['bbox'], bib['original_number'], bib['confidence']
-                )
+        On a GPU out-of-memory error the cache is emptied and the image retried with half the OCR
+        canvas (down to 1280) and half the ReID batch; if that still fails the error propagates.
+        """
+        canvas = self.ocr.canvas_size
+        while True:
+            try:
+                return self._detect_once(image_path, refine_bibs, canvas)
+            except Exception as e:
+                if not is_out_of_memory(e) or canvas <= MIN_OCR_CANVAS:
+                    raise
+                release_gpu_memory()
+                release_host_memory()
+                canvas = max(MIN_OCR_CANVAS, canvas // 2)
+                if self.use_reid:
+                    self.reid_embedder.batch_size = max(1, self.reid_embedder.batch_size // 2)
+                self.stats['oom_fallbacks'] += 1
+                self.monitor.count('oom_fallbacks')
+                print(f"  ! Out of GPU memory on {Path(image_path).name}; retrying with OCR canvas {canvas}")
 
-                if refined_number and refined_number != bib['original_number']:
-                    bib['number'] = refined_number
+    def detect_directories(self, image_dirs):
+        """
+        Stage 1 for every image in every directory, using the detection cache.
 
-        # Associate faces, people and bib numbers into runner records
-        associations = associate_people_with_bibs(
-            faces,
-            people,
-            bib_boxes,
-            img.width,
-            img.height,
+        Returns:
+            (records, errors, image_count)
+        """
+        groups = [(str(d), list_images(str(d))) for d in image_dirs]
+        total = sum(len(files) for _, files in groups)
+        records, errors = [], []
+        idx = 0
+
+        for folder, files in groups:
+            if len(groups) > 1:
+                print(f"\nFolder: {folder} ({len(files)} images)")
+            cache = DetectionCache.open(folder, self.cache_digest) if self.use_cache and files else None
+            try:
+                for path in files:
+                    idx += 1
+                    name = Path(path).name
+                    try:
+                        record = None if (cache is None or self.rebuild_cache) else cache.get(path)
+                        if record is not None:
+                            self.stats['cached'] += 1
+                            status = "cached"
+                        else:
+                            with self.monitor.stage("detect_total"):
+                                record = self.detect(path)
+                            self.stats['detected'] += 1
+                            status = "detected"
+                            if cache is not None:
+                                cache.put(path, record)
+                            release_host_memory()
+                        records.append(record)
+                        print(f"[{idx}/{total}] {name}: {status} - {len(record['faces'])} faces, "
+                              f"{len(record['people'])} people, {len(record['bib_boxes'])} bibs")
+                    except Exception as e:
+                        if is_out_of_memory(e):
+                            self.stats['oom_failures'] += 1
+                        msg = f"Error processing {name}: {e}"
+                        print(f"[{idx}/{total}] ✗ {msg}")
+                        errors.append(msg)
+            finally:
+                if cache is not None:
+                    cache.close()
+        return records, errors, total
+
+    # ------------------------------------------------------------------ stage 2: association
+
+    def associate(self, record, verbose=False):
+        """Runner records for one detection record with the current thresholds."""
+        return associate_people_with_bibs(
+            record['faces'],
+            record['people'] if self.match_with_reid else [],
+            record['bib_boxes'],
+            record['width'],
+            record['height'],
             min_face_confidence=self.min_face_confidence,
             min_bib_confidence=self.min_bib_confidence,
             min_person_confidence=self.min_person_confidence,
+            verbose=verbose,
         )
 
-        # Identify runners from gallery using batch operation (unless skipped for batch processing)
-        identifications = []
-        if not skip_gallery_ops and associations:
-            gallery_results = self.gallery.identify_runner_fused(
-                [face_embedding(a) for a in associations],
-                [body_embedding(a) for a in associations],
-            )
-            for assoc, (bib_from_gallery, score, source) in zip(associations, gallery_results):
-                identifications.append({
-                    'face_bbox': assoc['face']['bbox'] if assoc['face'] else None,
-                    'person_bbox': assoc['person']['bbox'] if assoc['person'] else None,
-                    'bib_from_ocr': assoc['bib_number'],
-                    'bib_from_gallery': bib_from_gallery,
-                    'match_distance': score,
-                    'match_source': source,
-                })
+    # ------------------------------------------------------------------ stage 3: matching
 
-        return {
-            'image': img,
-            'image_path': image_path,
-            'ocr_result': {'<OCR_WITH_REGION>': ocr_result},
-            'associations': associations,
-            'identifications': identifications
-        }
-
-    def process_directory(self, image_dir, write_metadata=True,
-                         include_all_detected_bibs=True, overwrite_metadata=False):
+    def match(self, records):
         """
-        Process all images in a directory
-
-        Args:
-            image_dir: Path to directory containing images
-            write_metadata: Write bib numbers to IPTC metadata (default: True)
-            include_all_detected_bibs: Include all detected bibs in metadata (default: True)
-            overwrite_metadata: Overwrite existing metadata instead of appending (default: False)
+        Associate every record, build the gallery and run the retroactive rounds.
 
         Returns:
-            Dictionary with success status and statistics
+            (results, match_stats); each result is a shallow copy of its record plus 'associations'
         """
-        # Find all image files
-        image_extensions = ('.jpg', '.jpeg', '.png', '.JPG', '.JPEG', '.PNG')
-        image_files = []
+        with self.monitor.stage("matching"):
+            results = [{**rec, 'associations': self.associate(rec)} for rec in records]
+            runners = [a for r in results for a in r['associations']]
 
-        for file in os.listdir(image_dir):
-            if file.endswith(image_extensions):
-                image_files.append(os.path.join(image_dir, file))
+            print(f"\n{'=' * 60}\nGALLERY + MATCHING\n{'=' * 60}")
+            print(f"Adding {len(runners)} runner records from {len(results)} images to the gallery...")
+            self.gallery.add_associations(runners)
+            print(f"Known runners: {self.gallery.get_runner_count()}  "
+                  f"unknown: {self.gallery.get_unknown_runner_count()}")
 
-        if not image_files:
-            return {
-                'success': False,
-                'message': f"No image files found in {image_dir}",
-                'images_processed': 0
-            }
+            stats = run_match_rounds(runners, self.gallery, max_rounds=self.max_rounds,
+                                     promote_face=self.promote_face_score,
+                                     promote_body=self.promote_body_score)
+            print(f"  ✓ {stats['total']} retroactive matches in {len(stats['rounds'])} round(s)")
+        return results, stats
 
-        print(f"Found {len(image_files)} image(s) to process")
-        print("="*60)
+    # ------------------------------------------------------------------ stage 4: metadata
 
-        # Process all images (OCR + face detection only, no gallery operations yet)
-        all_results = []
-        errors = []
+    def write_metadata(self, results, include_all_detected_bibs=True, overwrite_metadata=False):
+        print(f"\n{'=' * 60}\nWRITING METADATA\n{'=' * 60}")
+        written = 0
+        by_folder = {}
+        for result in results:
+            by_folder.setdefault(str(Path(result['image_path']).parent), []).append(result)
 
-        for idx, img_path in enumerate(image_files, 1):
-            try:
-                print(f"\n[{idx}/{len(image_files)}] Processing {Path(img_path).name}...")
-                result = self.process_image(img_path, refine_bibs=True, skip_gallery_ops=True)
-                all_results.append(result)
+        with self.monitor.stage("metadata"):
+            for folder, folder_results in by_folder.items():
+                cache = DetectionCache.open(folder, self.cache_digest) if self.use_cache else None
+                try:
+                    for result in folder_results:
+                        bibs = list(final_bibs(result, include_all_detected_bibs))
+                        if not bibs:
+                            continue
+                        if write_bib_numbers_to_metadata(result['image_path'], bibs, metadata_field='keywords',
+                                                         backup=True, overwrite=overwrite_metadata):
+                            written += 1
+                            print(f"  ✓ {Path(result['image_path']).name}: {', '.join(sorted(bibs))}")
+                            if cache is not None:
+                                cache.touch(result['image_path'])
+                finally:
+                    if cache is not None:
+                        cache.close()
+                deleted = cleanup_artifacts(folder)
+                if deleted:
+                    print(f"  ✓ Deleted {deleted} artifact file(s) in {folder}")
+        return written
 
-            except Exception as e:
-                error_msg = f"Error processing {Path(img_path).name}: {e}"
-                print(f"  ✗ {error_msg}")
-                errors.append(error_msg)
+    # ------------------------------------------------------------------ orchestration
 
-        # Batch gallery operations across ALL images
-        print(f"\n{'='*60}")
-        print("GALLERY OPERATIONS (BATCH)")
-        print(f"{'='*60}")
+    def reset_gallery(self):
+        """Start a fresh gallery with the same thresholds (e.g. between separate runs)."""
+        self.gallery = RunnerGallery(threshold=self.gallery.threshold,
+                                     body_threshold=self.gallery.body_threshold,
+                                     body_ratio=self.gallery.body_ratio)
 
-        # Collect all associations from all images
-        all_associations = []
-        for result in all_results:
-            all_associations.extend(result['associations'])
+    def process_directories(self, image_dirs, write_metadata=True, include_all_detected_bibs=True,
+                            overwrite_metadata=False, return_results=False):
+        """
+        Run all stages over one or more directories with a single shared gallery.
 
-        # Add all associations to gallery in one batch
-        if all_associations:
-            print(f"Adding {len(all_associations)} face-bib associations to gallery...")
-            self.gallery.add_associations(all_associations)
+        Returns:
+            Dictionary with success status and statistics (and 'results' if return_results)
+        """
+        image_dirs = [str(d) for d in image_dirs]
+        self.stats = Counter()
+        records, errors, total = self.detect_directories(image_dirs)
 
-        # Retroactive identification pass - identify all unidentified runners in one batch
-        match_sources = Counter()
-        if self.gallery.get_runner_count() > 0:
-            print(f"\n{'='*60}")
-            print("RETROACTIVE IDENTIFICATION PASS")
-            print(f"{'='*60}")
+        if not records and not errors:
+            return {'success': False, 'message': f"No image files found in {', '.join(image_dirs)}",
+                    'images_processed': 0}
 
-            # Collect all unidentified runners (face and/or body) across all results
-            unidentified_faces, unidentified_bodies = [], []
-            record_map = []  # batch index -> (result_idx, assoc_idx)
+        results, match_stats = self.match(records)
+        metadata_written = self.write_metadata(results, include_all_detected_bibs, overwrite_metadata) \
+            if write_metadata else 0
 
-            for result_idx, result in enumerate(all_results):
-                for assoc_idx, assoc in enumerate(result['associations']):
-                    fe, be = face_embedding(assoc), body_embedding(assoc)
-                    if not assoc['bib_number'] and (fe is not None or be is not None):
-                        unidentified_faces.append(fe)
-                        unidentified_bodies.append(be)
-                        record_map.append((result_idx, assoc_idx))
-
-            if record_map:
-                print(f"Identifying {len(record_map)} unidentified runners...")
-                gallery_results = self.gallery.identify_runner_fused(unidentified_faces, unidentified_bodies)
-
-                for (result_idx, assoc_idx), (bib_from_gallery, score, source) in zip(record_map, gallery_results):
-                    if bib_from_gallery:
-                        assoc = all_results[result_idx]['associations'][assoc_idx]
-                        assoc['bib_number'] = bib_from_gallery
-                        assoc['retroactive_match'] = True
-                        assoc['match_distance'] = score
-                        assoc['match_source'] = source
-                        match_sources[source] += 1
-
-                breakdown = ', '.join(f"{k}: {v}" for k, v in sorted(match_sources.items())) or 'none'
-                print(f"  ✓ Found {sum(match_sources.values())} retroactive matches ({breakdown})")
-            else:
-                print("  ✓ No unidentified runners to process")
-
-        # Write metadata to images
-        metadata_written = 0
-        if write_metadata:
-            print(f"\n{'='*60}")
-            print("WRITING METADATA")
-            print(f"{'='*60}")
-
-            for result in all_results:
-                bib_numbers = []
-
-                if include_all_detected_bibs:
-                    # Include ALL detected bib numbers from OCR
-                    ocr_result = result.get('ocr_result', {})
-                    if '<OCR_WITH_REGION>' in ocr_result:
-                        for label in ocr_result['<OCR_WITH_REGION>'].get('labels', []):
-                            if label.isdigit():
-                                bib_numbers.append(label)
-
-                # Also add bib numbers from associations
-                for assoc in result['associations']:
-                    if assoc['bib_number']:
-                        if (assoc.get('confidence', {}).get('is_confident', False) or
-                            assoc.get('retroactive_match')):
-                            bib_numbers.append(assoc['bib_number'])
-
-                # Remove duplicates
-                bib_numbers = list(set(bib_numbers))
-
-                if bib_numbers:
-                    success = write_bib_numbers_to_metadata(
-                        result['image_path'],
-                        bib_numbers,
-                        metadata_field='keywords',
-                        backup=True,
-                        overwrite=overwrite_metadata
-                    )
-
-                    if success:
-                        print(f"  ✓ {Path(result['image_path']).name}: {', '.join(sorted(bib_numbers))}")
-                        metadata_written += 1
-
-        # Cleanup artifacts
-        print(f"\n{'='*60}")
-        print("CLEANUP")
-        print(f"{'='*60}")
-        deleted_count = cleanup_artifacts(image_dir)
-        if deleted_count > 0:
-            print(f"  ✓ Deleted {deleted_count} artifact file(s)")
-        else:
-            print(f"  ✓ No artifact files to clean up")
-
-        # Final statistics
-        print(f"\n{'='*60}")
-        print("SUMMARY")
-        print(f"{'='*60}")
-        print(f"Images processed: {len(all_results)}/{len(image_files)}")
+        print(f"\n{'=' * 60}\nSUMMARY\n{'=' * 60}")
+        print(f"Images processed: {len(records)}/{total}  "
+              f"(cached {self.stats['cached']}, detected {self.stats['detected']})")
         print(f"Metadata written: {metadata_written}")
         print(f"Known runners: {self.gallery.get_runner_count()}")
         print(f"Unknown runners: {self.gallery.get_unknown_runner_count()}")
-        if match_sources:
-            print(f"Retroactive matches by source: {dict(match_sources)}")
+        if match_stats['by_source']:
+            print(f"Retroactive matches by source: {match_stats['by_source']}")
+        if self.stats['oom_fallbacks'] or self.stats['oom_failures']:
+            print(f"GPU out-of-memory: {self.stats['oom_fallbacks']} retried, "
+                  f"{self.stats['oom_failures']} failed")
         if errors:
             print(f"Errors: {len(errors)}")
 
-        return {
+        summary = {
             'success': len(errors) == 0,
-            'images_processed': len(all_results),
-            'images_total': len(image_files),
+            'images_processed': len(records),
+            'images_total': total,
             'metadata_written': metadata_written,
             'runners_identified': self.gallery.get_runner_count(),
-            'retroactive_matches': dict(match_sources),
-            'errors': errors
+            'retroactive_matches': match_stats['by_source'],
+            'match_rounds': match_stats['rounds'],
+            'cache': {'cached': self.stats['cached'], 'detected': self.stats['detected']},
+            'oom': {'fallbacks': self.stats['oom_fallbacks'], 'failures': self.stats['oom_failures']},
+            'vram_budget': self.vram_budget.describe() if self.vram_budget else None,
+            'errors': errors,
         }
+        if return_results:
+            summary['results'] = results
+        return summary
+
+    def process_directory(self, image_dir, write_metadata=True, include_all_detected_bibs=True,
+                          overwrite_metadata=False, return_results=False):
+        """Single-directory wrapper around process_directories."""
+        return self.process_directories([image_dir], write_metadata, include_all_detected_bibs,
+                                        overwrite_metadata, return_results)
+
+    def process_image(self, image_path, refine_bibs=True, skip_gallery_ops=False):
+        """
+        Detect + associate one image (and optionally identify against the current gallery).
+
+        Returns:
+            record plus 'associations' and 'identifications'
+        """
+        record = self.detect(image_path, refine_bibs)
+        result = {**record, 'associations': self.associate(record, verbose=True), 'identifications': []}
+        if not skip_gallery_ops and result['associations']:
+            matches = self.gallery.identify_runner_fused([face_embedding(a) for a in result['associations']],
+                                                         [body_embedding(a) for a in result['associations']])
+            for assoc, (bib, score, source) in zip(result['associations'], matches):
+                result['identifications'].append({
+                    'face_bbox': assoc['face']['bbox'] if assoc['face'] else None,
+                    'person_bbox': assoc['person']['bbox'] if assoc['person'] else None,
+                    'bib_from_ocr': assoc['bib_number'],
+                    'bib_from_gallery': bib,
+                    'match_distance': score,
+                    'match_source': source,
+                })
+        return result

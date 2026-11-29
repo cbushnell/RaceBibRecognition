@@ -9,36 +9,52 @@
 ```mermaid
 flowchart TD
     subgraph Input
-        IMG[/"Image directory<br/>.jpg .jpeg .png"/]
+        IMG[/"One or more photo folders<br/>.jpg .jpeg .png<br/>(shared gallery unless --separate-galleries)"/]
     end
 
-    subgraph PerImage["Per-image pass — processor.process_image"]
-        OCR["BibOCR (ocr.py)<br/>EasyOCR detect → range/confidence filter<br/>→ crop+upscale refine"]
-        FACE["FaceDetector (face_detection.py)<br/>InsightFace buffalo_l<br/>bbox + 512-d ArcFace embedding"]
-        PERSON["PersonDetector (person_reid.py)<br/>torchvision Faster R-CNN MobileNetV3<br/>person bboxes"]
-        REID["ReIDEmbedder (person_reid.py)<br/>OSNet x1.0 / MSMT17<br/>512-d body embedding"]
-        ASSOC["associate_people_with_bibs (association.py)<br/>face → person box<br/>bib → torso band, else face proximity"]
-        OCR -- "bib boxes + confidence" --> ASSOC
-        FACE -- "faces" --> ASSOC
-        PERSON -- "person boxes" --> REID
-        REID -- "people + embeddings" --> ASSOC
+    subgraph Detect["1 · Detect — processor.detect_directories (one decoded image alive at a time)"]
+        CACHE[("&lt;folder&gt;/.bibcache/detections.sqlite<br/>cache.py · keyed by filename + size + mtime + detection config")]
+        OCR["BibOCR (ocr.py)<br/>EasyOCR detect (canvas --ocr-canvas-size) → range/confidence filter<br/>→ crop+upscale refine"]
+        FACE["FaceDetector (face_detection.py)<br/>InsightFace buffalo_l: detection + recognition only<br/>bbox + float32 ArcFace embedding"]
+        PERSON["PersonDetector (person_reid.py)<br/>Faster R-CNN MobileNetV3, score ≥ 0.3"]
+        REID["ReIDEmbedder (person_reid.py)<br/>OSNet x1.0 / MSMT17 → float32 body embedding"]
+        REC["Detection record (no pixels)<br/>boxes · confidences · OCR text · embeddings"]
+        OCR --> REC
+        FACE --> REC
+        PERSON --> REID --> REC
     end
 
-    subgraph Batch["Batch pass — processor.process_directory"]
+    subgraph Match["2–3 · Associate + match — processor.match"]
+        ASSOC["associate_people_with_bibs (association.py)<br/>current thresholds · face → person · bib → torso, else face proximity"]
         GAL["RunnerGallery (gallery.py)<br/>face KNN + body KNN per bib<br/>OCR-confidence relabelling (face only)"]
-        RETRO["identify_runner_fused<br/>face ▸ body fallback ▸ fused when both agree<br/>body ratio test rejects look-alikes"]
-        META["write_bib_numbers_to_metadata (metadata.py)<br/>IPTC keywords"]
-        CLEAN["cleanup_artifacts (metadata.py)<br/>.bak ~ .tmp"]
+        ROUNDS["run_match_rounds (matching.py)<br/>identify_runner_fused per round<br/>promote confident matches → next round (--max-rounds)"]
     end
 
-    IMG --> OCR & FACE & PERSON
-    ASSOC -- "runner records<br/>{face?, person?, bib?}" --> GAL
-    GAL --> RETRO
-    RETRO -- "retroactive bibs<br/>+ match_source" --> META
-    ASSOC -- "OCR bibs (all / associated)" --> META
+    subgraph Write["4 · Metadata — processor.write_metadata"]
+        META["write_bib_numbers_to_metadata (metadata.py)<br/>IPTC keywords via results.final_bibs"]
+        CLEAN["cleanup_artifacts (metadata.py)"]
+    end
+
+    IMG --> CACHE
+    CACHE -- "hit" --> REC
+    CACHE -- "miss: decode image" --> OCR & FACE & PERSON
+    REC -- "store" --> CACHE
+    REC --> ASSOC
+    ASSOC -- "runner records {face?, person?, bib?}" --> GAL
+    GAL --> ROUNDS
+    ROUNDS -- "retroactive bibs + source + round" --> META
+    ASSOC -- "OCR bibs" --> META
+    META -- "touch (re-stamp size/mtime)" --> CACHE
     META --> CLEAN
 
-    PERSON -. "skipped with --no-reid" .- REID
+    subgraph Mem["Memory controls (device.py · memory.py)"]
+        BUDGET["VRAM budget: --max-vram-gb or auto (free − 10%)<br/>onnxruntime 25% (gpu_mem_limit, kSameAsRequested)<br/>torch 75% (per-process fraction)"]
+        OOM["OOM fallback: empty cache → retry with half OCR canvas / ReID batch"]
+        MON["MemoryMonitor: RSS (psutil) + device VRAM (NVML) per stage"]
+    end
+    BUDGET -.-> FACE & OCR & PERSON & REID
+    OOM -.-> OCR
+    MON -.-> Detect & Match & Write
 ```
 
 ## Module dependencies
@@ -46,8 +62,13 @@ flowchart TD
 ```mermaid
 flowchart LR
     main["main.py (CLI)"] --> processor
-    batch["scripts/batch_process.py"] -- "subprocess per dir" --> main
-    split["scripts/split_directory.py<br/>(standalone, stdlib)"]
+    batch["scripts/batch_process.py"] -- "one call, all dirs<br/>(or per dir with --separate-galleries)" --> main
+    split["scripts/split_directory.py<br/>(standalone, stdlib; skips .bibcache)"]
+    evalcli["scripts/evaluate.py"] --> processor
+    evalcli --> evaluation
+    evalcli --> results
+    bench["scripts/benchmark_memory.py"] --> processor
+    bench --> memory
 
     subgraph bib_recognition
         processor --> ocr
@@ -55,13 +76,18 @@ flowchart LR
         processor --> person_reid
         processor --> association
         processor --> gallery
+        processor --> matching
+        processor --> cache
+        processor --> memory
         processor --> metadata
+        processor --> results
+        processor --> device
+        matching --> gallery
+        evaluation --> results
         face_detection --> device
         person_reid --> device
         person_reid --> osnet["models/osnet.py"]
         ocr --> device
-        gallery
-        association
     end
 ```
 
@@ -70,17 +96,46 @@ flowchart LR
 | Module | Role | Inputs → Outputs | Key knobs |
 |---|---|---|---|
 | `main.py` | CLI, argument parsing | argv → exit code | all flags below |
-| `processor.py` | Orchestrates per-image and batch passes | image dir → stats, IPTC writes | — |
-| `ocr.py` | Bib text detection + refinement | PIL image → quad boxes, labels, confidences | `--min-bib-confidence`, `--bib-range` |
-| `face_detection.py` | Face boxes + ArcFace embeddings | PIL image → `[{bbox, confidence, embedding}]` | `--min-face-confidence` |
-| `person_reid.py` | Person boxes + OSNet body embeddings | PIL image → `[{bbox, confidence, embedding}]` | `--min-person-confidence`, `--no-reid` |
+| `processor.py` | Stages: detect (cached) → associate → match rounds → metadata | dirs → stats, IPTC writes | `--separate-galleries` |
+| `cache.py` | Per-folder sqlite detection cache, no pixels, no pickle | path ↔ record | `--no-cache`, `--rebuild-cache`, `--clear-cache` |
+| `ocr.py` | Bib text detection + refinement | RGB array → quad boxes, labels, confidences | `--min-bib-confidence`, `--bib-range`, `--ocr-canvas-size` |
+| `face_detection.py` | Face boxes + ArcFace embeddings (det + rec models only) | RGB array → `[{bbox, confidence, embedding}]` | `--min-face-confidence` (applied in association) |
+| `person_reid.py` | Person boxes + OSNet body embeddings | PIL image → `[{bbox, confidence, embedding}]` | `--min-person-confidence` (applied in association), `--no-reid`, `--half-precision` |
 | `models/osnet.py` | Vendored OSNet architecture (MIT, torchreid) | 256×128 crops → 512-d | — |
 | `association.py` | Builds runner records, assigns bibs | faces, people, bibs → records | torso band constants |
 | `gallery.py` | Cross-photo identity store + fused matching | records → `(bib, score, source)` | `--face-match-threshold`, `--body-match-threshold` |
+| `matching.py` | Iterative retroactive rounds with conservative promotion | runners + gallery → matches per round | `--max-rounds`, `--promote-face-score`, `--promote-body-score` |
+| `memory.py` | RSS / NVML / torch peak tracking per stage; host memory release | — | `--memory-report` |
+| `device.py` | CUDA → MPS → CPU; VRAM budget split; onnxruntime provider options; OOM detection | — | `--max-vram-gb` |
 | `metadata.py` | IPTC read/write, artifact cleanup | path + bibs → bool | `--no-metadata`, `--overwrite-metadata`, `--only-associated-bibs` |
-| `device.py` | CUDA → MPS → CPU / ONNX provider selection | — | — |
-| `scripts/batch_process.py` | Run `main.py` over many dirs | dirs + passthrough args → exit code | `--dirs-file`, `--stop-on-error` |
+| `results.py` | Final bibs per image with provenance; image listing (no model imports) | result → `{bib: source}` | `--only-associated-bibs` |
+| `evaluation.py` | Metrics vs `labels.csv`, annotation (reopens images), HTML report incl. memory + rounds | results + labels → report.html, results.json | — |
+| `scripts/batch_process.py` | Run `main.py` over many dirs | dirs + passthrough args → exit code | `--separate-galleries`, `--dirs-file` |
 | `scripts/split_directory.py` | Split / resplit / combine photo folders | dir → `<dir>_N` subdirs | `--per`, `--ext`, `--dry-run` |
+| `scripts/evaluate.py` | Local evaluation on private images (read-only) | `tests/test_images/` → `eval_output/<run>/` | `--compare-no-reid`, `--labels`, pipeline flags |
+| `scripts/benchmark_memory.py` | RAM slope / stage peaks / VRAM on synthetic photos | N synthetic images → report | `--compare-old`, `--cache`, `--max-vram-gb` |
+
+## Memory model
+
+| Resource | What uses it | Bound |
+|---|---|---|
+| Host RAM, retained | ~6 KB per image after detection (measured; was ~69 MB at 24 MP when results kept the decoded image) | Flat in image count |
+| Host RAM, per-image peak | One decoded image + model activations; CPU-only at 24 MP measured +4.9 GB in OCR, ~+2–2.8 GB in other stages | Transient; `--ocr-canvas-size` is the main lever |
+| Host RAM, models | EasyOCR, InsightFace (2 models), Faster R-CNN, OSNet | ~1.3 GB |
+| GPU VRAM | torch caching allocator (EasyOCR, Faster R-CNN, OSNet) + onnxruntime CUDA arena (InsightFace) + per-image activations | `--max-vram-gb` or auto; split 25% onnxruntime / 75% torch; OOM → smaller OCR canvas |
+
+## Local evaluation
+
+```mermaid
+flowchart LR
+    TI[/"tests/test_images/*.jpg<br/>(git-ignored)"/] --> D["detect_directories<br/>(cache in tests/test_images/.bibcache)"]
+    L[/"labels.csv (optional)"/] --> M
+    D -- "records" --> MT["match()"] --> F["final_bibs<br/>(results.py)"] --> M["score + aggregate<br/>(evaluation.py)"]
+    D -. "--compare-no-reid:<br/>same records, match_with_reid=False" .-> MB["match() baseline"] --> M
+    D --> A["annotate (reopens each image)"]
+    M & A --> R[/"eval_output/&lt;run&gt;/<br/>report.html · results.json · images/"/]
+    R -- "reviewer edits Expected →<br/>Download labels.csv" --> L
+```
 
 ## Matching decision (gallery.identify_runner_fused)
 
@@ -92,5 +147,9 @@ flowchart LR
 | ✔ bib A | ✔ bib B | lower normalized distance wins |
 | ✘ | ✘ | no match |
 
-Body embeddings describe clothing, so they are only valid within one race/session; the gallery is
-rebuilt for every `process_directory` run.
+Promotion between rounds: `face`/`fused` matches with score ≤ `--promote-face-score` add their face (and
+body) embedding; `body` matches need score ≤ `--promote-body-score` and add only their body embedding.
+Promoted embeddings carry no OCR confidence, so they never relabel a bib.
+
+Body embeddings describe clothing, so they are only valid within one race: folders passed together
+share one gallery and are treated as the same race (`--separate-galleries` otherwise).

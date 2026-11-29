@@ -9,7 +9,11 @@ Automated race bib number detection and tagging system using computer vision and
 - **Body Re-Identification**: torchvision person detection + OSNet ReID embeddings as a fallback when a face is hidden, turned away, or only matches weakly
 - **Confidence Tracking**: Automatically updates bib numbers based on confidence scores
 - **Metadata Tagging**: Writes bib numbers to IPTC keywords for easy photo organization
-- **Retroactive Identification**: Identifies runners in photos without visible bibs using face matching
+- **Retroactive Identification**: Identifies runners in photos without visible bibs, in repeated rounds so
+  matches can chain across photos
+- **Detection Cache**: Per-folder cache, so re-runs skip detection, interrupted runs resume, and thresholds
+  can be re-tuned in seconds
+- **Bounded Memory**: Host RAM stays flat as photo count grows; the GPU memory budget is detected automatically or set with `--max-vram-gb`
 - **Automatic Cleanup**: Removes temporary artifact files after processing
 - **Cross-platform**: Windows, macOS and Linux (CUDA → Apple MPS/CoreML → CPU selected automatically)
 
@@ -42,6 +46,19 @@ Process all images in a directory:
 ```bash
 python main.py /path/to/race/photos
 ```
+
+Process several folders of **the same race** together. They share one runner gallery, so a bib seen in
+one folder can tag the same runner in another:
+
+```bash
+python main.py race/part_0 race/part_1 race/part_2
+```
+
+> Body re-identification relies on clothing, so only group folders from the same race. For different races
+> use `--separate-galleries` or run them separately.
+
+With bounded memory you no longer need to split large races into folders of about 200 photos. A whole race can go
+in a single folder.
 
 ### Advanced Options
 
@@ -113,6 +130,47 @@ python main.py /path/to/photos --bib-range 3000-4000
 python main.py /path/to/photos --body-match-threshold 0.25
 ```
 
+#### Matching rounds
+
+**`--max-rounds`** (default: `3`)
+- After the first retroactive pass, confident matches are added to the gallery and matching runs again, so
+  a runner seen only from behind can be reached through a side view that matched their bib photo.
+  `1` restores the single-pass behaviour.
+
+**`--promote-face-score`** (default: `0.75`) and **`--promote-body-score`** (default: `0.5`)
+- How confident a match must be (normalized distance, lower is stricter) before it seeds the next round.
+  Body-only matches use the stricter threshold and add only their body embedding. Promoted matches never
+  relabel a bib read by OCR.
+
+**`--separate-galleries`**
+- Match each folder on its own instead of sharing one gallery across all folders.
+
+#### Memory and cache
+
+**`--max-vram-gb`** (default: auto)
+- GPU memory budget. By default it is the free VRAM at start-up minus 10%, so nothing assumes a particular
+  GPU. The budget is split between InsightFace (onnxruntime, 25%) and the torch models (75%). If an image
+  still runs out of GPU memory, it is retried with a smaller OCR canvas instead of crashing.
+
+**`--ocr-canvas-size`** (default: `2560`)
+- Working size of EasyOCR's text detector, which is the largest per-image GPU cost. Lower values use less VRAM
+  but may miss small bibs. Check the effect with `scripts/evaluate.py`.
+
+**`--half-precision`**
+- Runs person detection and ReID in fp16 on CUDA, using less VRAM.
+
+**`--memory-report`**
+- At the end, prints the peak RAM and VRAM for each stage (OCR, faces, people, ReID, matching, metadata).
+
+**Detection cache:** results are stored in `<folder>/.bibcache/`, with no pixels, a few KB per photo.
+Re-runs with different matching thresholds (`--min-face-confidence`, `--face-match-threshold`,
+`--max-rounds` and so on) skip detection entirely. Writing metadata keeps the cache valid. Changing
+`--bib-range`, `--min-bib-confidence`, `--ocr-canvas-size` or ReID on/off triggers re-detection automatically.
+
+- `--no-cache`: don't read or write the cache
+- `--rebuild-cache`: re-detect everything
+- `--clear-cache`: delete `.bibcache/` from the given folders and exit
+
 #### Combining Options
 
 You can combine multiple options together:
@@ -127,7 +185,9 @@ python main.py /path/to/photos \
 
 ### Batch processing several directories
 
-Replaces the old `process_directories.ps1`. Any option not listed below is forwarded to `main.py`:
+Replaces the old `process_directories.ps1`. By default every folder goes to **one** `main.py` run with a
+shared gallery. Add `--separate-galleries` to process each folder in its own run instead. Any other option is
+forwarded to `main.py`:
 
 ```bash
 uv run python scripts/batch_process.py photos/part_0 photos/part_1 \
@@ -162,7 +222,9 @@ RaceBibRecognition/
 ├── main.py                          # CLI entry point
 ├── scripts/
 │   ├── batch_process.py             # Run main.py over many directories
-│   └── split_directory.py           # Split / resplit / combine photo folders
+│   ├── split_directory.py           # Split / resplit / combine photo folders
+│   ├── evaluate.py                  # Local evaluation report on private photos
+│   └── benchmark_memory.py          # RAM / VRAM benchmark on synthetic photos
 ├── src/
 │   └── bib_recognition/
 │       ├── ocr.py                   # OCR and text detection using EasyOCR
@@ -171,8 +233,11 @@ RaceBibRecognition/
 │       ├── models/osnet.py          # Vendored OSNet architecture (MIT)
 │       ├── association.py           # Face / person / bib association
 │       ├── gallery.py               # Runner tracking + fused face/body matching
+│       ├── matching.py              # Iterative retroactive matching rounds
+│       ├── cache.py                 # Per-folder detection cache (.bibcache/)
+│       ├── memory.py                # RAM / VRAM measurement
 │       ├── metadata.py              # IPTC metadata operations
-│       ├── device.py                # CUDA / MPS / CPU selection
+│       ├── device.py                # CUDA / MPS / CPU selection + VRAM budget
 │       └── processor.py             # Main processing pipeline
 ├── docs/ARCHITECTURE.md             # Pipeline + module diagrams (update on every PR)
 ├── tests/
@@ -182,6 +247,7 @@ RaceBibRecognition/
 
 ## How It Works
 
+0. **Cache lookup**: Photos already processed with the same detection settings skip steps 1–3
 1. **OCR Detection**: Scans each image for text regions and identifies bib numbers
 2. **Face Detection**: Detects faces in the image using InsightFace
 3. **Person Detection + ReID**: Detects people and computes a full-body appearance embedding (OSNet)
@@ -189,12 +255,13 @@ RaceBibRecognition/
    (falling back to proximity below the face). Runners with no visible face can still own a bib.
 5. **Gallery Building**: Builds a gallery of known runners with face and body embeddings
 6. **Retroactive Identification**: Identifies runners whose bibs weren't visible. Uses face first, body
-   ReID when the face is missing or only matches weakly, and a combined score when both agree.
+   ReID when the face is missing or only matches weakly, and a combined score when both agree. This repeats
+   for up to `--max-rounds` rounds, and confident matches from one round seed the next.
 7. **Metadata Writing**: Writes all detected bib numbers to IPTC keywords
 8. **Cleanup**: Removes temporary backup files
 
-Body embeddings describe clothing, so they only work within a single race/session (the gallery is
-rebuilt on every run).
+Body embeddings describe clothing, so they only work within a single race. The gallery is rebuilt on every
+run and shared across the folders given to that run.
 
 ## Output
 
@@ -221,6 +288,37 @@ rebuilt on every run).
 ```bash
 uv run pytest
 ```
+
+### Memory benchmark
+
+Generates large synthetic photos, never yours, and measures retained RAM per image, per-stage peaks and
+(on CUDA hosts) device VRAM:
+
+```bash
+uv run python scripts/benchmark_memory.py --n 30 --compare-old --cache
+uv run python scripts/benchmark_memory.py --n 20 --max-vram-gb 6   # check a tight GPU budget holds
+```
+
+### Evaluating on your own photos (kept local)
+
+Put photos in `tests/test_images/`, which is git-ignored except for its README, and run:
+
+```bash
+uv run python scripts/evaluate.py --bib-range 1000-9999 --compare-no-reid --open
+```
+
+This runs the full pipeline without touching the images, then writes `eval_output/<timestamp>/report.html`
+(also git-ignored). The report has:
+
+- each photo annotated with person, face and bib boxes, runner→bib links, and the final tag with its source
+  (`associated`, `ocr`, `face`, `body`, `fused`)
+- a per-runner table (confidences, how the bib was assigned, match score) and the raw OCR readings
+- precision, recall and F1 overall and per source, when `tests/test_images/labels.csv` exists
+- with `--compare-no-reid`, which bibs body ReID gained or lost compared with face-only matching
+- an **Expected** field on each image and a **Download labels.csv** button, so you can build ground truth
+  from the first run
+
+See [tests/test_images/README.md](tests/test_images/README.md) for the labels format.
 
 Every PR that changes `main.py`, `src/` or `scripts/` must update `docs/ARCHITECTURE.md`. CI enforces this
 (add the `skip-arch-doc` label for changes with no architectural impact).
