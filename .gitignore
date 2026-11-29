@@ -130,5 +130,10 @@ dmypy.json
 
 # Race Bib Numbering-specific
 images/*
-test_images/*
+# Private evaluation photos and labels, at any depth (e.g. tests/test_images/); keep only the README
+**/test_images/*
+!**/test_images/README.md
+eval_output/
+# Per-folder detection cache written next to photos
+.bibcache/
 *.ipynb

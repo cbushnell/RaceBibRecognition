@@ -7,19 +7,30 @@ import easyocr
 from PIL import Image
 import numpy as np
 
+from .device import is_out_of_memory
+
+DEFAULT_CANVAS_SIZE = 2560  # EasyOCR's default; the main per-image VRAM lever
+OCR_MODEL_ID = f"easyocr/{easyocr.__version__}/en"
+
 
 class BibOCR:
     """Handles OCR operations for bib number detection using EasyOCR"""
 
-    def __init__(self, languages=['en'], gpu=True, bib_range=None, min_bib_confidence=0.5):
+    def __init__(self, languages=['en'], gpu=None, bib_range=None, min_bib_confidence=0.5,
+                 canvas_size=DEFAULT_CANVAS_SIZE):
         """
         Initialize the OCR model
 
         Args:
             languages: List of language codes for EasyOCR (default: ['en'])
-            gpu: Whether to use GPU acceleration if available (default: True)
+            gpu: Use CUDA if available (default: auto)
+            canvas_size: Max side EasyOCR's text detector works at (default: 2560)
         """
-        print(f"Loading EasyOCR model with languages: {languages}...")
+        self.canvas_size = canvas_size
+        if gpu is None:
+            from .device import cuda_available
+            gpu = cuda_available()
+        print(f"Loading EasyOCR model with languages: {languages} (gpu={gpu})...")
         self.reader = easyocr.Reader(languages, gpu=gpu)
         print("EasyOCR model loaded successfully")
         self.min_bib_confidence = min_bib_confidence
@@ -29,21 +40,20 @@ class BibOCR:
             print(f"Only considering bibs in the range {self.bib_range[0]} to {self.bib_range[1]}")
             
 
-    def detect_text_regions(self, image):
+    def detect_text_regions(self, image, canvas_size=None):
         """
         Detect text regions in an image
 
         Args:
-            image: PIL Image
+            image: PIL Image or RGB numpy array
+            canvas_size: override self.canvas_size (used by the out-of-memory fallback)
 
         Returns:
             Dictionary with quad_boxes, labels, and confidences (compatible with Florence-2 format)
         """
-        # Convert PIL Image to numpy array
-        img_array = np.array(image)
-
-        # Run EasyOCR detection
-        results = self.reader.readtext(img_array, contrast_ths=0.4)
+        img_array = image if isinstance(image, np.ndarray) else np.asarray(image)
+        results = self.reader.readtext(img_array, contrast_ths=0.4,
+                                       canvas_size=canvas_size or self.canvas_size)
 
         # Convert EasyOCR results to Florence-2 compatible format
         quad_boxes = []
@@ -53,10 +63,9 @@ class BibOCR:
         for detection in results:
             bbox, text, confidence = detection
             try:
-                if (
-                    (self.bib_range and int(text) in range(self.bib_range[0], self.bib_range[1] + 1)) or not self.bib_range
-                    and confidence >= self.min_bib_confidence
-                ):
+                in_range = (not self.bib_range
+                            or self.bib_range[0] <= int(text) <= self.bib_range[1])
+                if in_range and confidence >= self.min_bib_confidence:
                     # bbox is [[x1,y1], [x2,y2], [x3,y3], [x4,y4]]
                     # Flatten to [x1, y1, x2, y2, x3, y3, x4, y4]
                     quad_box = [coord for point in bbox for coord in point]
@@ -118,7 +127,9 @@ class BibOCR:
             results = self.reader.readtext(upscaled_array, contrast_ths=0.4)
 
             # Find all detected bib numbers matching defined criteria
-            numbers = [{'bbox': bbox, 'text': text, "conf": conf} for (bbox, text, conf) in results if self.bib_range and text.isnumeric() and int(text) in range(self.bib_range[0], self.bib_range[1] + 1)]
+            numbers = [{'bbox': bbox, 'text': text, "conf": conf} for (bbox, text, conf) in results
+                       if text.isdigit() and (not self.bib_range
+                                              or self.bib_range[0] <= int(text) <= self.bib_range[1])]
 
             if numbers:
                 max_confidence_number = max(numbers, key=lambda num: num['conf'])
@@ -132,6 +143,8 @@ class BibOCR:
             return None
 
         except Exception as e:
+            if is_out_of_memory(e):
+                raise
             print(f"    Warning: Bib refinement failed: {e}")
             return None
 

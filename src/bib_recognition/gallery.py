@@ -1,406 +1,347 @@
 """
-Runner gallery for tracking faces and bib numbers across multiple photos
+Runner gallery for tracking faces, bodies and bib numbers across multiple photos.
+
+Two embedding modalities are indexed per bib:
+- face: InsightFace ArcFace embeddings (highly discriminative)
+- body: OSNet person ReID embeddings (clothing/appearance; valid within one race)
+
+Identification fuses both: face when it matches, body as a fallback when the face is
+missing or its best match is too weak, and a boosted score when both agree.
 """
 
+import numpy as np
 from scipy.spatial.distance import cosine, euclidean
 from sklearn.neighbors import NearestNeighbors
-import numpy as np
+
+NO_MATCH = (None, float('inf'))
 
 
 def compare_faces(embedding1, embedding2, metric='cosine'):
-    """
-    Compare two face embeddings and return similarity score
-
-    Args:
-        embedding1: First face embedding vector
-        embedding2: Second face embedding vector
-        metric: 'cosine' or 'euclidean' distance
-
-    Returns:
-        distance: Lower values indicate more similar faces
-    """
+    """Distance between two embeddings (lower = more similar)."""
     if embedding1 is None or embedding2 is None:
         return float('inf')
-
     if metric == 'cosine':
         return cosine(embedding1, embedding2)
-    else:
-        return euclidean(embedding1, embedding2)
+    return euclidean(embedding1, embedding2)
+
+
+def face_embedding(record):
+    face = record.get('face')
+    return face.get('embedding') if face else None
+
+
+def body_embedding(record):
+    person = record.get('person')
+    return person.get('embedding') if person else None
+
+
+def _is_batch(embeddings):
+    """True for a list of embeddings (or Nones), False for a single embedding vector."""
+    return (isinstance(embeddings, list) and len(embeddings) > 0
+            and (embeddings[0] is None or isinstance(embeddings[0], (list, np.ndarray))))
+
+
+class EmbeddingIndex:
+    """Nearest-neighbour index over labelled embeddings."""
+
+    def __init__(self, metric='cosine'):
+        self.metric = metric
+        self.labels = []
+        self.knn = None
+
+    def build(self, labelled):
+        """labelled: iterable of (label, embedding)"""
+        pairs = list(labelled)
+        self.labels = [label for label, _ in pairs]
+        if pairs:
+            self.knn = NearestNeighbors(metric=self.metric).fit(np.asarray([e for _, e in pairs]))
+        else:
+            self.knn = None
+
+    def __len__(self):
+        return len(self.labels)
+
+    def nearest(self, embeddings, k=1):
+        """For each query, a best-first list of up to k (label, distance) pairs."""
+        if self.knn is None or not embeddings:
+            return [[] for _ in embeddings]
+        k = min(k, len(self.labels))
+        distances, indices = self.knn.kneighbors(np.asarray(embeddings), n_neighbors=k)
+        return [[(self.labels[j], float(d)) for d, j in zip(drow, irow)]
+                for drow, irow in zip(distances, indices)]
 
 
 class RunnerGallery:
     """
-    Manages a gallery of runner faces mapped to bib numbers.
-    Tracks confidence scores for bib numbers to handle re-identification.
+    Gallery of runners keyed by bib number, with confidence tracking so that a later,
+    more confident OCR reading can relabel a runner.
     """
 
-    def __init__(self, threshold=0.4, metric='cosine'):
+    def __init__(self, threshold=0.4, metric='cosine', body_threshold=0.3, body_ratio=0.9):
         """
-        Initialize the gallery
-
         Args:
-            threshold: Distance threshold for face matching (default: 0.4)
-            metric: Distance metric to use ('cosine' or 'euclidean', default: 'cosine')
+            threshold: face distance threshold for a match (default: 0.4)
+            metric: distance metric ('cosine' or 'euclidean')
+            body_threshold: body ReID distance threshold for a match (default: 0.3)
+            body_ratio: body match is rejected as ambiguous unless
+                        best_distance < body_ratio * second_best_bib_distance (default: 0.9)
         """
-        self.gallery = {}  # bib_number -> list of embeddings
-        self.bib_confidence = {}  # bib_number -> {'confidence': float, 'size': float, 'info': dict}
-        self.unknown_runners = []  # List of embeddings for runners without bib numbers
         self.threshold = threshold
-        self.next_unknown_id = 1
+        self.body_threshold = body_threshold
+        self.body_ratio = body_ratio
         self.metric = metric
 
-        # KNN indices for fast lookup
-        self.knn_gallery = None  # NearestNeighbors for known runners
-        self.knn_unknown = None  # NearestNeighbors for unknown runners
+        self.gallery = {}       # bib -> list of face embeddings
+        self.body_gallery = {}  # bib -> list of body embeddings
+        self.bib_confidence = {}  # bib -> {'confidence', 'size', 'info'}
 
-        # Mappings to track which embedding belongs to which bib
-        self.gallery_embeddings = []  # List of all gallery embeddings
-        self.gallery_bib_map = []  # Parallel array: embedding index -> bib_number
-        self.unknown_embeddings = []  # List of unknown representative embeddings
-        self.unknown_id_map = []  # Parallel array: embedding index -> unknown_id
+        # Unknown runners: {'id', 'modality': 'face'|'body', 'embeddings', 'representative_embedding'}
+        self.unknown_runners = []
+        self.next_unknown_id = 1
+
+        self.face_index = EmbeddingIndex(metric)
+        self.body_index = EmbeddingIndex(metric)
+        self.unknown_face_index = EmbeddingIndex(metric)
+        self.unknown_body_index = EmbeddingIndex(metric)
+
+    # ------------------------------------------------------------------ indices
 
     def _rebuild_gallery_index(self):
-        """
-        Rebuild the KNN index for known runners (gallery).
-        Called after adding/removing runners from the gallery.
-        """
-        self.gallery_embeddings = []
-        self.gallery_bib_map = []
-
-        for bib_number, embeddings in self.gallery.items():
-            for emb in embeddings:
-                self.gallery_embeddings.append(emb)
-                self.gallery_bib_map.append(bib_number)
-
-        if len(self.gallery_embeddings) > 0:
-            self.knn_gallery = NearestNeighbors(
-                n_neighbors=1,
-                metric=self.metric,
-                algorithm='auto'
-            )
-            self.knn_gallery.fit(np.array(self.gallery_embeddings))
-        else:
-            self.knn_gallery = None
+        self.face_index.build((bib, e) for bib, embs in self.gallery.items() for e in embs)
+        self.body_index.build((bib, e) for bib, embs in self.body_gallery.items() for e in embs)
 
     def _rebuild_unknown_index(self):
-        """
-        Rebuild the KNN index for unknown runners.
-        Called after adding unknown runners.
-        """
-        self.unknown_embeddings = []
-        self.unknown_id_map = []
+        for modality, index in (('face', self.unknown_face_index), ('body', self.unknown_body_index)):
+            index.build((r['id'], r['representative_embedding'])
+                        for r in self.unknown_runners if r['modality'] == modality)
 
-        for unknown_runner in self.unknown_runners:
-            self.unknown_embeddings.append(unknown_runner['representative_embedding'])
-            self.unknown_id_map.append(unknown_runner['id'])
+    def _remove_bib(self, bib):
+        self.gallery.pop(bib, None)
+        self.body_gallery.pop(bib, None)
+        self.bib_confidence.pop(bib, None)
 
-        if len(self.unknown_embeddings) > 0:
-            self.knn_unknown = NearestNeighbors(
-                n_neighbors=1,
-                metric=self.metric,
-                algorithm='auto'
-            )
-            self.knn_unknown.fit(np.array(self.unknown_embeddings))
-        else:
-            self.knn_unknown = None
+    # ------------------------------------------------------------------ matching
 
-    def add_runner(self, bib_number, face_embedding, confidence_info=None):
-        """
-        Add runner(s) face(s) to the gallery with confidence tracking.
-        If a runner with this embedding already exists but with a different bib number,
-        the bib number will be updated if the new one has higher confidence.
-
-        Args:
-            bib_number: The bib number detected, or list of bib numbers for batch operation
-            face_embedding: Face embedding vector, or list of face embeddings for batch operation
-            confidence_info: Dict with 'face', 'bib_size', 'bib_ocr', 'is_confident', 'bib_info'
-                           or list of dicts for batch operation
-        """
-        # Detect batch vs single input
-        is_batch = isinstance(bib_number, list)
-
-        if is_batch:
-            # Normalize inputs for batch processing
-            bib_numbers = bib_number
-            face_embeddings = face_embedding if isinstance(face_embedding, list) else [face_embedding] * len(bib_numbers)
-            confidence_infos = confidence_info if isinstance(confidence_info, list) else [confidence_info] * len(bib_numbers)
-
-            if len(bib_numbers) != len(face_embeddings):
-                raise ValueError("bib_numbers and face_embeddings must have the same length")
-
-            return self._add_runner_batch(bib_numbers, face_embeddings, confidence_infos)
-        else:
-            # Convert single to batch, process, return
-            if face_embedding is None:
-                return
-
-            return self._add_runner_batch([bib_number], [face_embedding], [confidence_info])
-
-    def _add_runner_batch(self, bib_numbers, face_embeddings, confidence_infos):
-        """
-        Internal batch processor for add_runner.
-        Optimized to rebuild KNN index only once at the end.
-        """
-        # Check for existing faces in batch using current index
-        existing_bibs = []
-        if self.knn_gallery is not None and len(self.gallery_embeddings) > 0:
-            valid_embeddings = [emb for emb in face_embeddings if emb is not None]
-            if valid_embeddings:
-                distances, indices = self.knn_gallery.kneighbors(np.array(valid_embeddings))
-
-                valid_idx = 0
-                for emb in face_embeddings:
-                    if emb is None:
-                        existing_bibs.append(None)
-                    elif distances[valid_idx][0] < self.threshold:
-                        existing_bibs.append(self.gallery_bib_map[indices[valid_idx][0]])
-                        valid_idx += 1
-                    else:
-                        existing_bibs.append(None)
-                        valid_idx += 1
-            else:
-                existing_bibs = [None] * len(face_embeddings)
-        else:
-            existing_bibs = [None] * len(face_embeddings)
-
-        # Process each runner (without rebuilding index each time)
-        for i, (bib_number, face_embedding, confidence_info) in enumerate(zip(bib_numbers, face_embeddings, confidence_infos)):
-            if face_embedding is None:
-                continue
-
-            existing_bib = existing_bibs[i]
-
-            # If found under different bib number, compare confidence
-            if existing_bib and existing_bib != bib_number:
-                existing_conf = self.bib_confidence.get(existing_bib, {}).get('confidence', 0.0)
-                new_conf = confidence_info.get('bib_ocr', 0.0) if confidence_info else 0.0
-
-                if new_conf > existing_conf:
-                    # Remove old bib number
-                    if existing_bib in self.gallery:
-                        del self.gallery[existing_bib]
-                    if existing_bib in self.bib_confidence:
-                        del self.bib_confidence[existing_bib]
-                else:
-                    # Keep the existing bib number, add this embedding to it
-                    bib_number = existing_bib
-
-            # Add to gallery
-            if bib_number not in self.gallery:
-                self.gallery[bib_number] = []
-
-            self.gallery[bib_number].append(face_embedding)
-
-            # Update confidence tracking if this is higher confidence
-            if confidence_info:
-                new_conf = confidence_info.get('bib_ocr', 0.0)
-                existing_conf_data = self.bib_confidence.get(bib_number, {})
-                existing_conf = existing_conf_data.get('confidence', 0.0)
-
-                if new_conf > existing_conf:
-                    self.bib_confidence[bib_number] = {
-                        'confidence': new_conf,
-                        'size': confidence_info.get('bib_size', 0),
-                        'info': confidence_info.get('bib_info')
-                    }
-
-        # Rebuild the KNN index only once after all additions
-        self._rebuild_gallery_index()
-
-    def add_unknown_runner(self, face_embedding):
-        """
-        Add face(s) without a bib number.
-        First check if it matches any existing unknown runner or known runner.
-
-        Args:
-            face_embedding: Face embedding vector, or list of face embeddings for batch operation
-
-        Returns:
-            Bib number or "UNKNOWN_X" identifier (single), or list of identifiers (batch)
-        """
-        # Detect batch vs single input
-        is_batch = isinstance(face_embedding, list) and len(face_embedding) > 0 and isinstance(face_embedding[0], (list, np.ndarray))
-
-        if is_batch:
-            # Process batch
-            return self._add_unknown_runner_batch(face_embedding)
-        else:
-            # Convert single to batch, process, and return single result
-            if face_embedding is None:
-                return None
-
-            results = self._add_unknown_runner_batch([face_embedding])
-            return results[0]
-
-    def _add_unknown_runner_batch(self, face_embeddings):
-        """
-        Internal batch processor for add_unknown_runner.
-        Optimized to rebuild KNN index only once at the end.
-        """
-        results = []
-
-        # Check all embeddings against known runners in batch
-        known_matches = self.identify_runner(face_embeddings)
-
-        # Separate into known matches and truly unknown
-        unknown_embeddings = []
-        unknown_positions = []
-
-        for i, (face_emb, (bib_match, _)) in enumerate(zip(face_embeddings, known_matches)):
-            if face_emb is None:
-                results.append(None)
-            elif bib_match:
-                results.append(bib_match)
-            else:
-                results.append(None)  # Placeholder
-                unknown_embeddings.append(face_emb)
-                unknown_positions.append(i)
-
-        # Check unknown embeddings against existing unknown runners in batch
-        if unknown_embeddings:
-            if self.knn_unknown is not None and len(self.unknown_embeddings) > 0:
-                distances, indices = self.knn_unknown.kneighbors(np.array(unknown_embeddings))
-
-                for j, pos in enumerate(unknown_positions):
-                    if distances[j][0] < self.threshold:
-                        # Found matching unknown runner
-                        unknown_id = self.unknown_id_map[indices[j][0]]
-                        for unknown_runner in self.unknown_runners:
-                            if unknown_runner['id'] == unknown_id:
-                                unknown_runner['embeddings'].append(unknown_embeddings[j])
-                                results[pos] = f"UNKNOWN_{unknown_id}"
-                                break
-                    else:
-                        # New unknown runner
-                        unknown_id = self.next_unknown_id
-                        self.next_unknown_id += 1
-                        self.unknown_runners.append({
-                            'id': unknown_id,
-                            'embeddings': [unknown_embeddings[j]],
-                            'representative_embedding': unknown_embeddings[j]
-                        })
-                        results[pos] = f"UNKNOWN_{unknown_id}"
-            else:
-                # No existing unknowns, create new for all
-                for j, pos in enumerate(unknown_positions):
-                    unknown_id = self.next_unknown_id
-                    self.next_unknown_id += 1
-                    self.unknown_runners.append({
-                        'id': unknown_id,
-                        'embeddings': [unknown_embeddings[j]],
-                        'representative_embedding': unknown_embeddings[j]
-                    })
-                    results[pos] = f"UNKNOWN_{unknown_id}"
-
-            # Rebuild unknown index once
-            self._rebuild_unknown_index()
-
-        # Add known matches to gallery in batch
-        known_bibs = [bib for bib, _ in known_matches if bib]
-        known_embs = [emb for emb, (bib, _) in zip(face_embeddings, known_matches) if emb is not None and bib]
-
-        if known_bibs:
-            self.add_runner(known_bibs, known_embs)
-
+    def _match_faces(self, embeddings):
+        results = [NO_MATCH] * len(embeddings)
+        valid = [i for i, e in enumerate(embeddings) if e is not None]
+        for i, nn in zip(valid, self.face_index.nearest([embeddings[i] for i in valid])):
+            if nn and nn[0][1] < self.threshold:
+                results[i] = nn[0]
         return results
 
-    def add_associations(self, associations):
-        """
-        Add multiple face-bib associations to the gallery (optimized batch processing)
-
-        Args:
-            associations: List of association dictionaries
-        """
-        if not associations:
-            return
-
-        # Separate known runners from unknown runners
-        known_bibs = []
-        known_embeddings = []
-        known_confidences = []
-
-        unknown_embeddings = []
-
-        for assoc in associations:
-            if assoc['bib_number'] and assoc['face']['embedding']:
-                known_bibs.append(assoc['bib_number'])
-                known_embeddings.append(assoc['face']['embedding'])
-                known_confidences.append(assoc.get('confidence'))
-            elif assoc['face']['embedding']:
-                unknown_embeddings.append(assoc['face']['embedding'])
-
-        # Process in batches for better performance
-        if known_bibs:
-            self.add_runner(known_bibs, known_embeddings, known_confidences)
-
-        if unknown_embeddings:
-            self.add_unknown_runner(unknown_embeddings)
+    def _match_bodies(self, embeddings, k=20):
+        """Body matching with a distinct-bib ratio test to reject ambiguous look-alikes."""
+        results = [NO_MATCH] * len(embeddings)
+        valid = [i for i, e in enumerate(embeddings) if e is not None]
+        for i, nn in zip(valid, self.body_index.nearest([embeddings[i] for i in valid], k=k)):
+            best_per_bib = {}
+            for label, dist in nn:  # nn is sorted ascending, so first hit per label is its min
+                best_per_bib.setdefault(label, dist)
+            ranked = list(best_per_bib.items())
+            if not ranked or ranked[0][1] >= self.body_threshold:
+                continue
+            if len(ranked) > 1 and ranked[0][1] >= self.body_ratio * ranked[1][1]:
+                continue
+            results[i] = ranked[0]
+        return results
 
     def identify_runner(self, face_embedding):
         """
-        Identify which runner this face belongs to (only checks known runners with bibs)
-
-        Args:
-            face_embedding: Face embedding vector or list of face embeddings
+        Face-only identification against known runners.
 
         Returns:
-            If single embedding: (bib_number, confidence_distance) or (None, inf) if no match
-            If multiple embeddings: List of (bib_number, confidence_distance) tuples
+            single embedding: (bib_number, distance) or (None, inf)
+            list of embeddings: list of those tuples
         """
-        # Detect batch vs single input
-        is_batch = isinstance(face_embedding, list) and len(face_embedding) > 0 and isinstance(face_embedding[0], (list, np.ndarray))
+        if _is_batch(face_embedding):
+            return self._match_faces(face_embedding)
+        if face_embedding is None:
+            return NO_MATCH
+        return self._match_faces([face_embedding])[0]
 
-        if is_batch:
-            # Process batch
-            return self._identify_runner_batch(face_embedding)
-        else:
-            # Convert single to batch, process, and return single result
-            if face_embedding is None:
-                return None, float('inf')
-
-            results = self._identify_runner_batch([face_embedding])
-            return results[0]
-
-    def _identify_runner_batch(self, face_embeddings):
+    def identify_runner_fused(self, face_embeddings, body_embeddings):
         """
-        Identify which runners multiple faces belong to (vectorized batch operation)
+        Identify runners using face and body embeddings together (batch).
 
-        Args:
-            face_embeddings: List of face embedding vectors
+        Decision per runner:
+          - face and body agree           -> source 'fused', score = face_norm * body_norm
+          - only one matches               -> that modality
+          - both match different bibs      -> the lower normalized distance wins
+        Normalized distance = distance / modality threshold, so scores are in [0, 1).
 
         Returns:
-            List of (bib_number, confidence_distance) tuples, one per input embedding
+            list of (bib_number | None, score, source | None)
         """
-        if not face_embeddings:
-            return []
+        n = len(face_embeddings)
+        if len(body_embeddings) != n:
+            raise ValueError("face_embeddings and body_embeddings must have the same length")
 
-        # Filter out None embeddings but track their positions
-        valid_indices = []
-        valid_embeddings = []
-        for i, emb in enumerate(face_embeddings):
-            if emb is not None:
-                valid_indices.append(i)
-                valid_embeddings.append(emb)
+        faces = self._match_faces(face_embeddings)
+        bodies = self._match_bodies(body_embeddings)
 
-        # Initialize results with (None, inf) for all positions
-        results = [(None, float('inf'))] * len(face_embeddings)
-
-        # Process valid embeddings in batch
-        if valid_embeddings and self.knn_gallery is not None and len(self.gallery_embeddings) > 0:
-            distances, indices = self.knn_gallery.kneighbors(np.array(valid_embeddings))
-
-            for i, valid_idx in enumerate(valid_indices):
-                best_distance = distances[i][0]
-                if best_distance < self.threshold:
-                    best_match = self.gallery_bib_map[indices[i][0]]
-                    results[valid_idx] = (best_match, best_distance)
-
+        results = []
+        for (face_bib, face_d), (body_bib, body_d) in zip(faces, bodies):
+            nf = face_d / self.threshold if face_bib else None
+            nb = body_d / self.body_threshold if body_bib else None
+            if face_bib and body_bib:
+                if face_bib == body_bib:
+                    results.append((face_bib, nf * nb, 'fused'))
+                elif nf <= nb:
+                    results.append((face_bib, nf, 'face'))
+                else:
+                    results.append((body_bib, nb, 'body'))
+            elif face_bib:
+                results.append((face_bib, nf, 'face'))
+            elif body_bib:
+                results.append((body_bib, nb, 'body'))
+            else:
+                results.append((None, float('inf'), None))
         return results
 
+    # ------------------------------------------------------------------ adding
+
+    def add_runner(self, bib_number, face_embedding, confidence_info=None, body_embedding=None):
+        """
+        Add runner(s) to the gallery with confidence tracking. If a face already matches a
+        runner under a different bib, the more confident OCR reading wins.
+
+        Batch mode: pass lists for bib_number, face_embedding and (optionally)
+        confidence_info / body_embedding; entries may be None.
+        """
+        if isinstance(bib_number, list):
+            n = len(bib_number)
+            faces = face_embedding if face_embedding is not None else [None] * n
+            confs = confidence_info if isinstance(confidence_info, list) else [confidence_info] * n
+            bodies = body_embedding if body_embedding is not None else [None] * n
+            if not (len(faces) == len(confs) == len(bodies) == n):
+                raise ValueError("bib_numbers and embeddings must have the same length")
+            return self._add_runner_batch(bib_number, faces, confs, bodies)
+
+        if face_embedding is None and body_embedding is None:
+            return
+        return self._add_runner_batch([bib_number], [face_embedding], [confidence_info], [body_embedding])
+
+    def _add_runner_batch(self, bib_numbers, face_embeddings, confidence_infos, body_embeddings):
+        # Relabelling uses face matches only: body similarity is not discriminative enough to
+        # justify overriding an OCR-read bib (e.g. teammates in identical shirts).
+        existing = self._match_faces(face_embeddings)
+
+        for bib, face, conf, body, (existing_bib, _) in zip(
+                bib_numbers, face_embeddings, confidence_infos, body_embeddings, existing):
+            if face is None and body is None:
+                continue
+
+            new_conf = conf.get('bib_ocr', 0.0) if conf else 0.0
+            if existing_bib and existing_bib != bib:
+                existing_conf = self.bib_confidence.get(existing_bib, {}).get('confidence', 0.0)
+                if new_conf > existing_conf:
+                    self._remove_bib(existing_bib)
+                else:
+                    bib = existing_bib
+
+            if face is not None:
+                self.gallery.setdefault(bib, []).append(face)
+            if body is not None:
+                self.body_gallery.setdefault(bib, []).append(body)
+
+            if conf and new_conf > self.bib_confidence.get(bib, {}).get('confidence', 0.0):
+                self.bib_confidence[bib] = {
+                    'confidence': new_conf,
+                    'size': conf.get('bib_size', 0),
+                    'info': conf.get('bib_info'),
+                }
+
+        self._rebuild_gallery_index()
+
+    def add_unknown_runner(self, face_embedding, body_embedding=None):
+        """
+        Add runner(s) without a bib. Matches against known runners first (fused), then
+        clusters the rest into UNKNOWN_<id> groups by face, or by body when no face exists.
+
+        Returns:
+            bib number / "UNKNOWN_X" (single) or a list of them (batch)
+        """
+        if _is_batch(face_embedding) or _is_batch(body_embedding):
+            n = len(face_embedding) if face_embedding is not None else len(body_embedding)
+            return self._add_unknown_runner_batch(face_embedding or [None] * n, body_embedding or [None] * n)
+        if face_embedding is None and body_embedding is None:
+            return None
+        return self._add_unknown_runner_batch([face_embedding], [body_embedding])[0]
+
+    def _add_unknown_runner_batch(self, face_embeddings, body_embeddings):
+        matches = self.identify_runner_fused(face_embeddings, body_embeddings)
+
+        results = [None] * len(face_embeddings)
+        pending = []  # (position, modality, embedding)
+        expand_bibs, expand_faces = [], []
+
+        for i, (face, body, (bib, _, source)) in enumerate(zip(face_embeddings, body_embeddings, matches)):
+            if bib:
+                results[i] = bib
+                # Grow the known gallery with face matches only (body matches could drift).
+                if face is not None and source in ('face', 'fused'):
+                    expand_bibs.append(bib)
+                    expand_faces.append(face)
+            elif face is not None:
+                pending.append((i, 'face', face))
+            elif body is not None:
+                pending.append((i, 'body', body))
+
+        by_id = {r['id']: r for r in self.unknown_runners}
+        for modality, index, threshold in (('face', self.unknown_face_index, self.threshold),
+                                           ('body', self.unknown_body_index, self.body_threshold)):
+            items = [(pos, emb) for pos, m, emb in pending if m == modality]
+            if not items:
+                continue
+            for (pos, emb), nn in zip(items, index.nearest([emb for _, emb in items])):
+                if nn and nn[0][1] < threshold:
+                    runner = by_id[nn[0][0]]
+                    runner['embeddings'].append(emb)
+                else:
+                    runner = {'id': self.next_unknown_id, 'modality': modality,
+                              'embeddings': [emb], 'representative_embedding': emb}
+                    self.next_unknown_id += 1
+                    self.unknown_runners.append(runner)
+                    by_id[runner['id']] = runner
+                results[pos] = f"UNKNOWN_{runner['id']}"
+
+        if pending:
+            self._rebuild_unknown_index()
+        if expand_bibs:
+            self.add_runner(expand_bibs, expand_faces)
+        return results
+
+    def add_associations(self, associations):
+        """Add runner records (from association.associate_people_with_bibs) in one batch."""
+        if not associations:
+            return
+
+        known = ([], [], [], [])  # bibs, faces, confidences, bodies
+        unknown = ([], [])        # faces, bodies
+
+        for rec in associations:
+            fe, be = face_embedding(rec), body_embedding(rec)
+            if fe is None and be is None:
+                continue
+            if rec['bib_number']:
+                for lst, val in zip(known, (rec['bib_number'], fe, rec.get('confidence'), be)):
+                    lst.append(val)
+            else:
+                unknown[0].append(fe)
+                unknown[1].append(be)
+
+        if known[0]:
+            self.add_runner(known[0], known[1], known[2], known[3])
+        if unknown[0]:
+            self._add_unknown_runner_batch(unknown[0], unknown[1])
+
+    # ------------------------------------------------------------------ stats
+
     def get_runner_count(self):
-        """Get number of unique runners in gallery (with known bib numbers)"""
-        return len(self.gallery)
+        """Number of unique runners with known bib numbers."""
+        return len(set(self.gallery) | set(self.body_gallery))
 
     def get_unknown_runner_count(self):
-        """Get number of unknown runners (without bib numbers)"""
+        """Number of unknown runners (without bib numbers)."""
         return len(self.unknown_runners)
