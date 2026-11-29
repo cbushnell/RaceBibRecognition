@@ -48,6 +48,9 @@ flowchart LR
     main["main.py (CLI)"] --> processor
     batch["scripts/batch_process.py"] -- "subprocess per dir" --> main
     split["scripts/split_directory.py<br/>(standalone, stdlib)"]
+    evalcli["scripts/evaluate.py"] --> processor
+    evalcli --> evaluation
+    evalcli --> results
 
     subgraph bib_recognition
         processor --> ocr
@@ -56,6 +59,8 @@ flowchart LR
         processor --> association
         processor --> gallery
         processor --> metadata
+        processor --> results
+        evaluation --> results
         face_detection --> device
         person_reid --> device
         person_reid --> osnet["models/osnet.py"]
@@ -78,9 +83,25 @@ flowchart LR
 | `association.py` | Builds runner records, assigns bibs | faces, people, bibs → records | torso band constants |
 | `gallery.py` | Cross-photo identity store + fused matching | records → `(bib, score, source)` | `--face-match-threshold`, `--body-match-threshold` |
 | `metadata.py` | IPTC read/write, artifact cleanup | path + bibs → bool | `--no-metadata`, `--overwrite-metadata`, `--only-associated-bibs` |
+| `results.py` | Final bibs per image with provenance; image listing (no model imports) | result → `{bib: source}` | `--only-associated-bibs` |
+| `evaluation.py` | Metrics vs `labels.csv`, image annotation, HTML report | results + labels → report.html, results.json | — |
 | `device.py` | CUDA → MPS → CPU / ONNX provider selection | — | — |
 | `scripts/batch_process.py` | Run `main.py` over many dirs | dirs + passthrough args → exit code | `--dirs-file`, `--stop-on-error` |
 | `scripts/split_directory.py` | Split / resplit / combine photo folders | dir → `<dir>_N` subdirs | `--per`, `--ext`, `--dry-run` |
+| `scripts/evaluate.py` | Local evaluation on private images (read-only, no metadata writes) | `tests/test_images/` → `eval_output/<run>/` | `--compare-no-reid`, `--labels`, pipeline flags |
+
+## Local evaluation
+
+```mermaid
+flowchart LR
+    TI[/"tests/test_images/*.jpg<br/>(git-ignored)"/] --> P["BibRecognitionProcessor<br/>write_metadata=False"]
+    L[/"labels.csv (optional)"/] --> M
+    P -- "per-image results" --> F["final_bibs<br/>(results.py)"] --> M["score + aggregate<br/>(evaluation.py)"]
+    P -. "--compare-no-reid:<br/>reset gallery, use_reid=False" .-> P2["baseline run"] --> M
+    P --> A["annotate"]
+    M & A --> R[/"eval_output/&lt;run&gt;/<br/>report.html · results.json · images/"/]
+    R -- "reviewer edits Expected →<br/>Download labels.csv" --> L
+```
 
 ## Matching decision (gallery.identify_runner_fused)
 

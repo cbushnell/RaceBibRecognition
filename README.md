@@ -222,6 +222,27 @@ rebuilt on every run).
 uv run pytest
 ```
 
+### Evaluating on your own photos (kept local)
+
+Put photos in `tests/test_images/`, which is git-ignored except for its README, and run:
+
+```bash
+uv run python scripts/evaluate.py --bib-range 1000-9999 --compare-no-reid --open
+```
+
+This runs the full pipeline without touching the images, then writes `eval_output/<timestamp>/report.html`
+(also git-ignored). The report has:
+
+- each photo annotated with person, face and bib boxes, runner→bib links, and the final tag with its source
+  (`associated`, `ocr`, `face`, `body`, `fused`)
+- a per-runner table (confidences, how the bib was assigned, match score) and the raw OCR readings
+- precision, recall and F1 overall and per source, when `tests/test_images/labels.csv` exists
+- with `--compare-no-reid`, which bibs body ReID gained or lost compared with face-only matching
+- an **Expected** field on each image and a **Download labels.csv** button, so you can build ground truth
+  from the first run
+
+See [tests/test_images/README.md](tests/test_images/README.md) for the labels format.
+
 Every PR that changes `main.py`, `src/` or `scripts/` must update `docs/ARCHITECTURE.md`. CI enforces this
 (add the `skip-arch-doc` label for changes with no architectural impact).
 

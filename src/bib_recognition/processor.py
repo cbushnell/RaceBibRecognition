@@ -2,17 +2,17 @@
 Main processing pipeline for race bib recognition
 """
 
-import os
+from collections import Counter
 from pathlib import Path
+
 from PIL import Image
 
 from .ocr import BibOCR, quad_to_bbox
-from collections import Counter
-
 from .association import associate_people_with_bibs
 from .face_detection import FaceDetector
 from .gallery import RunnerGallery, body_embedding, face_embedding
 from .metadata import write_bib_numbers_to_metadata, cleanup_artifacts
+from .results import final_bibs, list_images
 
 
 class BibRecognitionProcessor:
@@ -133,12 +133,22 @@ class BibRecognitionProcessor:
             'image': img,
             'image_path': image_path,
             'ocr_result': {'<OCR_WITH_REGION>': ocr_result},
+            'faces': faces,
+            'people': people,
+            'bib_boxes': bib_boxes,
             'associations': associations,
             'identifications': identifications
         }
 
+    def reset_gallery(self):
+        """Start a fresh gallery with the same thresholds (e.g. between evaluation runs)."""
+        self.gallery = RunnerGallery(threshold=self.gallery.threshold,
+                                     body_threshold=self.gallery.body_threshold,
+                                     body_ratio=self.gallery.body_ratio)
+
     def process_directory(self, image_dir, write_metadata=True,
-                         include_all_detected_bibs=True, overwrite_metadata=False):
+                         include_all_detected_bibs=True, overwrite_metadata=False,
+                         return_results=False):
         """
         Process all images in a directory
 
@@ -147,17 +157,12 @@ class BibRecognitionProcessor:
             write_metadata: Write bib numbers to IPTC metadata (default: True)
             include_all_detected_bibs: Include all detected bibs in metadata (default: True)
             overwrite_metadata: Overwrite existing metadata instead of appending (default: False)
+            return_results: Include per-image results under 'results' (default: False)
 
         Returns:
             Dictionary with success status and statistics
         """
-        # Find all image files
-        image_extensions = ('.jpg', '.jpeg', '.png', '.JPG', '.JPEG', '.PNG')
-        image_files = []
-
-        for file in os.listdir(image_dir):
-            if file.endswith(image_extensions):
-                image_files.append(os.path.join(image_dir, file))
+        image_files = list_images(image_dir)
 
         if not image_files:
             return {
@@ -244,25 +249,7 @@ class BibRecognitionProcessor:
             print(f"{'='*60}")
 
             for result in all_results:
-                bib_numbers = []
-
-                if include_all_detected_bibs:
-                    # Include ALL detected bib numbers from OCR
-                    ocr_result = result.get('ocr_result', {})
-                    if '<OCR_WITH_REGION>' in ocr_result:
-                        for label in ocr_result['<OCR_WITH_REGION>'].get('labels', []):
-                            if label.isdigit():
-                                bib_numbers.append(label)
-
-                # Also add bib numbers from associations
-                for assoc in result['associations']:
-                    if assoc['bib_number']:
-                        if (assoc.get('confidence', {}).get('is_confident', False) or
-                            assoc.get('retroactive_match')):
-                            bib_numbers.append(assoc['bib_number'])
-
-                # Remove duplicates
-                bib_numbers = list(set(bib_numbers))
+                bib_numbers = list(final_bibs(result, include_all_detected_bibs))
 
                 if bib_numbers:
                     success = write_bib_numbers_to_metadata(
@@ -277,15 +264,16 @@ class BibRecognitionProcessor:
                         print(f"  ✓ {Path(result['image_path']).name}: {', '.join(sorted(bib_numbers))}")
                         metadata_written += 1
 
-        # Cleanup artifacts
-        print(f"\n{'='*60}")
-        print("CLEANUP")
-        print(f"{'='*60}")
-        deleted_count = cleanup_artifacts(image_dir)
-        if deleted_count > 0:
-            print(f"  ✓ Deleted {deleted_count} artifact file(s)")
-        else:
-            print(f"  ✓ No artifact files to clean up")
+        # Cleanup artifacts (only created by metadata writes; leave the directory untouched otherwise)
+        if write_metadata:
+            print(f"\n{'='*60}")
+            print("CLEANUP")
+            print(f"{'='*60}")
+            deleted_count = cleanup_artifacts(image_dir)
+            if deleted_count > 0:
+                print(f"  ✓ Deleted {deleted_count} artifact file(s)")
+            else:
+                print(f"  ✓ No artifact files to clean up")
 
         # Final statistics
         print(f"\n{'='*60}")
@@ -300,7 +288,7 @@ class BibRecognitionProcessor:
         if errors:
             print(f"Errors: {len(errors)}")
 
-        return {
+        summary = {
             'success': len(errors) == 0,
             'images_processed': len(all_results),
             'images_total': len(image_files),
@@ -309,3 +297,6 @@ class BibRecognitionProcessor:
             'retroactive_matches': dict(match_sources),
             'errors': errors
         }
+        if return_results:
+            summary['results'] = all_results
+        return summary
