@@ -245,43 +245,15 @@ RaceBibRecognition/
 └── README.md
 ```
 
-## How It Works
-
-0. **Cache lookup**: Photos already processed with the same detection settings skip steps 1–3
-1. **OCR Detection**: Scans each image for text regions and identifies bib numbers
-2. **Face Detection**: Detects faces in the image using InsightFace
-3. **Person Detection + ReID**: Detects people and computes a full-body appearance embedding (OSNet)
-4. **Association**: Links each face to its person box, then assigns bibs to a person's torso
-   (falling back to proximity below the face). Runners with no visible face can still own a bib.
-5. **Gallery Building**: Builds a gallery of known runners with face and body embeddings
-6. **Retroactive Identification**: Identifies runners whose bibs weren't visible. Uses face first, body
-   ReID when the face is missing or only matches weakly, and a combined score when both agree. This repeats
-   for up to `--max-rounds` rounds, and confident matches from one round seed the next.
-7. **Metadata Writing**: Writes all detected bib numbers to IPTC keywords
-8. **Cleanup**: Removes temporary backup files
-
-Body embeddings describe clothing, so they only work within a single race. The gallery is rebuilt on every
-run and shared across the folders given to that run.
-
-## Output
-
-- **Exit Code**: Returns 0 on success, 1 on error
-- **Metadata**: Bib numbers written to IPTC keywords field
-- **Statistics**: Prints summary of processed images, identified runners, and errors
-
 ## Requirements
 
 - Python 3.10–3.13
 - CUDA-compatible GPU (optional, for faster processing)
-- Sufficient disk space for model weights (~2-3GB)
+- Sufficient disk space for model weights (~2-3GB). They download on first run: InsightFace `buffalo_l`,
+  EasyOCR, torchvision Faster R-CNN, and OSNet from Hugging Face (`kaiyangzhou/osnet`)
+- Write access to the photo folders: `.bak` backups are created while writing IPTC metadata (and removed
+  afterwards), and the detection cache is stored in `.bibcache/`
 
-## Notes
-
-- First run downloads model weights: InsightFace `buffalo_l`, EasyOCR, torchvision Faster R-CNN, and
-  OSNet from Hugging Face (`kaiyangzhou/osnet`)
-- Processing time depends on image count and hardware
-- Backup files (.bak) are created before modifying image metadata
-- All detected bib numbers are tagged by default, even if not associated with a face
 
 ## Development
 
@@ -322,7 +294,3 @@ See [tests/test_images/README.md](tests/test_images/README.md) for the labels fo
 
 Every PR that changes `main.py`, `src/` or `scripts/` must update `docs/ARCHITECTURE.md`. CI enforces this
 (add the `skip-arch-doc` label for changes with no architectural impact).
-
-## License
-
-See LICENSE file for details.
