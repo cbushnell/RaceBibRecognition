@@ -46,6 +46,7 @@ def fake_result(path):
     return {
         "image": Image.new("RGB", (512, 512), "white"),
         "image_path": str(path),
+        "width": 512, "height": 512,
         "ocr_result": {"<OCR_WITH_REGION>": {"labels": ["1284", "x9"]}},
         "faces": [], "people": [person], "bib_boxes": [bib],
         "associations": [

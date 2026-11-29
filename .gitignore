@@ -134,4 +134,6 @@ images/*
 **/test_images/*
 !**/test_images/README.md
 eval_output/
+# Per-folder detection cache written next to photos
+.bibcache/
 *.ipynb

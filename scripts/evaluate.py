@@ -48,18 +48,21 @@ def parse_args(argv=None):
     p.add_argument("--body-match-threshold", type=float, default=0.3)
     p.add_argument("--bib-range", type=str)
     p.add_argument("--no-reid", action="store_true", help="Evaluate face-only matching")
+    p.add_argument("--max-rounds", type=int, default=3)
+    p.add_argument("--promote-face-score", type=float, default=0.75)
+    p.add_argument("--promote-body-score", type=float, default=0.5)
+    p.add_argument("--ocr-canvas-size", type=int, default=2560)
+    p.add_argument("--max-vram-gb", type=float)
+    p.add_argument("--half-precision", action="store_true")
+    p.add_argument("--no-cache", action="store_true", help="Do not read/write <image_dir>/.bibcache")
+    p.add_argument("--rebuild-cache", action="store_true", help="Re-detect every image and refresh the cache")
     return p.parse_args(argv)
 
 
-def collect(processor, image_dir, include_all):
-    """Run the pipeline without writing metadata; returns (raw results by path, predicted bibs by path)."""
+def predictions(results, include_all):
     from bib_recognition.results import final_bibs
 
-    summary = processor.process_directory(str(image_dir), write_metadata=False,
-                                          include_all_detected_bibs=include_all, return_results=True)
-    results = {r["image_path"]: r for r in summary.get("results", [])}
-    predicted = {path: final_bibs(r, include_all) for path, r in results.items()}
-    return results, predicted, summary.get("errors", [])
+    return {r["image_path"]: final_bibs(r, include_all) for r in results}
 
 
 def main(argv=None):
@@ -88,6 +91,9 @@ def main(argv=None):
     out_dir = args.out.resolve() / run_id
     config = {k: v for k, v in vars(args).items() if k not in ("image_dir", "out", "labels", "open")}
 
+    from bib_recognition.memory import MemoryMonitor
+
+    monitor = MemoryMonitor().start()
     processor = BibRecognitionProcessor(
         min_face_confidence=args.min_face_confidence,
         min_bib_confidence=args.min_bib_confidence,
@@ -96,16 +102,31 @@ def main(argv=None):
         min_person_confidence=args.min_person_confidence,
         face_match_threshold=args.face_match_threshold,
         body_match_threshold=args.body_match_threshold,
+        max_rounds=args.max_rounds,
+        promote_face_score=args.promote_face_score,
+        promote_body_score=args.promote_body_score,
+        ocr_canvas_size=args.ocr_canvas_size,
+        max_vram_gb=args.max_vram_gb,
+        half_precision=args.half_precision,
+        use_cache=not args.no_cache,
+        rebuild_cache=args.rebuild_cache,
+        monitor=monitor,
     )
 
-    results, predicted, errors = collect(processor, image_dir, include_all)
+    # Read-only: detect (or load from cache) and match, never write metadata.
+    records, errors, _ = processor.detect_directories([image_dir])
+    results_list, match_stats = processor.match(records)
+    results = {r["image_path"]: r for r in results_list}
+    predicted = predictions(results_list, include_all)
 
     baseline_predicted = None
     if args.compare_no_reid and not args.no_reid:
-        print("\n" + "=" * 60 + "\nBASELINE RUN (face only, --no-reid)\n" + "=" * 60)
+        print("\n" + "=" * 60 + "\nBASELINE (same detections, face-only matching)\n" + "=" * 60)
         processor.reset_gallery()
-        processor.use_reid = False
-        _, baseline_predicted, _ = collect(processor, image_dir, include_all)
+        processor.match_with_reid = False
+        baseline_results, _ = processor.match(records)
+        baseline_predicted = predictions(baseline_results, include_all)
+    monitor.stop()
 
     print("\n" + "=" * 60 + "\nBUILDING REPORT\n" + "=" * 60)
     (out_dir / "images").mkdir(parents=True, exist_ok=True)
@@ -121,7 +142,7 @@ def main(argv=None):
             continue
         summary = ev.summarize_result(results[path], predicted[path], expected)
         annotated_name = f"{idx:04d}_{Path(name).stem}.jpg"
-        ev.annotate(results[path]["image"], summary).save(out_dir / "images" / annotated_name, quality=88)
+        ev.annotate(path, summary).save(out_dir / "images" / annotated_name, quality=88)
         summary["annotated"] = annotated_name
         if baseline_predicted is not None:
             summary["baseline_predicted"] = baseline_predicted.get(path, {})
@@ -136,6 +157,10 @@ def main(argv=None):
         "image_dir": str(image_dir),
         "labels": str(labels_path) if labels else None,
         "config": config,
+        "match_rounds": match_stats["rounds"],
+        "cache": {"cached": processor.stats["cached"], "detected": processor.stats["detected"]},
+        "memory": {**monitor.report(),
+                   "vram_budget": processor.vram_budget.describe() if processor.vram_budget else None},
     }
     report = ev.write_outputs(out_dir, run, images, metrics, baseline)
 
@@ -151,6 +176,9 @@ def main(argv=None):
     if baseline is not None:
         print(f"vs --no-reid: +{baseline.get('gained', 0)} / -{baseline.get('lost', 0)} bibs "
               f"across {baseline.get('changed_images', 0)} images")
+    print(f"Cache: {processor.stats['cached']} cached, {processor.stats['detected']} detected")
+    print(f"Peak RAM: {run['memory']['peak_ram_mb']:.0f} MB"
+          + (f"  peak VRAM: {run['memory']['peak_vram_mb']:.0f} MB" if run['memory']['peak_vram_mb'] else ""))
     print(f"\nReport: {report}")
 
     if args.open:

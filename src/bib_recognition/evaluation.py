@@ -157,6 +157,7 @@ def runner_rows(result):
             "retroactive": bool(a.get("retroactive_match")),
             "match_source": a.get("match_source"),
             "match_score": _round(a.get("match_distance")),
+            "match_round": a.get("match_round"),
         })
     return rows
 
@@ -173,19 +174,12 @@ def ocr_rows(result):
     return rows
 
 
-def exif_orientation(image):
-    try:
-        return int(image.getexif().get(0x0112, 1))
-    except Exception:
-        return 1
-
-
 def summarize_result(result, predicted, expected):
     return {
         "file": Path(result["image_path"]).name,
-        "width": result["image"].width,
-        "height": result["image"].height,
-        "exif_orientation": exif_orientation(result["image"]),
+        "width": result["width"],
+        "height": result["height"],
+        "exif_orientation": result.get("exif_orientation", 1),
         "predicted": predicted,
         "expected": sorted(expected) if expected is not None else None,
         "score": score_image(predicted, expected),
@@ -224,12 +218,21 @@ def _tag(draw, xy, text, color, font):
 
 
 def annotate(image, summary, max_side=1600):
-    """Draw people, faces, bibs, links and final labels; returns a resized RGB copy."""
+    """
+    Draw people, faces, bibs, links and final labels; returns a resized RGB copy.
+
+    Args:
+        image: PIL Image or a path (reopened with a reduced-size JPEG decode)
+    """
+    if not isinstance(image, Image.Image):
+        image = Image.open(image)
+        image.draft("RGB", (max_side, max_side))  # decode JPEGs at reduced scale; no-op for others
     # Drawn on the image exactly as the pipeline saw it (EXIF rotation is not applied by the pipeline).
     img = image.convert("RGB")
-    scale = min(1.0, max_side / max(img.size))
-    if scale < 1.0:
-        img = img.resize((int(img.width * scale), int(img.height * scale)), Image.LANCZOS)
+    if max(img.size) > max_side:
+        ratio = max_side / max(img.size)
+        img = img.resize((int(img.width * ratio), int(img.height * ratio)), Image.LANCZOS)
+    scale = img.width / summary["width"]  # detection coordinates are in original pixels
 
     def s(b):
         return [v * scale for v in b]
@@ -303,7 +306,7 @@ def _runner_table(rows):
             "<th>How</th><th>Match score</th></tr>")
     body = []
     for r in rows:
-        how = (f"retro · {r['match_source']}" if r["retroactive"]
+        how = (f"retro · {r['match_source']} · round {r.get('match_round') or 1}" if r["retroactive"]
                else (r["association"] or "—"))
         if r["bib"] and not r["retroactive"] and not r["is_confident"]:
             how += " (not confident)"
@@ -476,6 +479,43 @@ document.getElementById('fill').addEventListener('click', () => {
 """
 
 
+def _memory_html(memory):
+    if not memory:
+        return ""
+    vram = memory.get("peak_vram_mb") is not None
+    head = "<tr><th>Stage</th><th>Calls</th><th>Seconds</th><th>Peak RAM (MB)</th><th>+RAM</th>"
+    if vram:
+        head += "<th>Peak VRAM (MB)</th><th>+VRAM</th><th>torch alloc</th><th>torch reserved</th>"
+    rows = []
+    for name, st in memory["stages"].items():
+        cells = [name, st["calls"], st["seconds"], st["peak_ram_mb"], st["max_ram_increase_mb"]]
+        if vram:
+            cells += [st["peak_vram_mb"], st["max_vram_increase_mb"],
+                      st["torch_peak_allocated_mb"], st["torch_peak_reserved_mb"]]
+        rows.append("<tr>" + "".join(f"<td>{html.escape(str('–' if c is None else c))}</td>" for c in cells)
+                    + "</tr>")
+    summary = f"Peak RAM {memory['peak_ram_mb']:.0f} MB"
+    if vram:
+        summary += f" · peak VRAM (device) {memory['peak_vram_mb']:.0f} MB"
+    if memory.get("vram_budget"):
+        summary += f" · budget {html.escape(memory['vram_budget'])}"
+    if memory.get("counters"):
+        summary += " · " + ", ".join(f"{html.escape(k)}={v}" for k, v in memory["counters"].items())
+    return (f"<h2>Memory</h2><p class='muted'>{summary}</p>"
+            f"<table class='grid'>{head}</tr>{''.join(rows)}</table>")
+
+
+def _rounds_html(rounds):
+    if not rounds:
+        return ""
+    rows = "".join(
+        f"<tr><td>{r['round']}</td><td>{sum(r['matched'].values())}</td>"
+        f"<td>{html.escape(', '.join(f'{k}: {v}' for k, v in sorted(r['matched'].items())) or '–')}</td>"
+        f"<td>{r['promoted']}</td></tr>" for r in rounds)
+    return ("<h2>Retroactive match rounds</h2><table class='grid'><tr><th>Round</th><th>Matches</th>"
+            f"<th>By source</th><th>Promoted to gallery</th></tr>{rows}</table>")
+
+
 def render_report(run, images, metrics, baseline=None):
     o = metrics["overall"]
     labelled = metrics["labelled_images"]
@@ -547,6 +587,8 @@ labels: {html.escape(run['labels'] or 'none')}</div>
 <p class="muted">Sources: <b>associated</b> = OCR bib on a runner in this photo · <b>ocr</b> = unassigned
 OCR text · <b>face</b>/<b>body</b>/<b>fused</b> = retroactive gallery match.</p>
 {base_html}
+{_rounds_html(run.get("match_rounds"))}
+{_memory_html(run.get("memory"))}
 <details><summary>Run configuration</summary><table class="grid">{cfg}</table></details>
 <h2>Images</h2>
 <div class="toolbar">{filter_html}<span style="flex:1"></span>

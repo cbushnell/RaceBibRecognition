@@ -14,6 +14,21 @@ def list_images(image_dir):
                   if f.lower().endswith(IMAGE_EXTENSIONS) and not f.startswith('.'))
 
 
+def exif_orientation(image):
+    """EXIF orientation tag of a PIL image (1 = upright / not set)."""
+    try:
+        return int(image.getexif().get(0x0112, 1))
+    except Exception:
+        return 1
+
+
+def ocr_labels(result):
+    """Raw OCR labels of a record (new 'ocr_labels' key, or the legacy Florence-2 shaped dict)."""
+    if 'ocr_labels' in result:
+        return result['ocr_labels']
+    return result.get('ocr_result', {}).get('<OCR_WITH_REGION>', {}).get('labels', [])
+
+
 def final_bibs(result, include_all_detected_bibs=True):
     """
     Bib numbers the pipeline tags an image with, mapped to where each came from.
@@ -25,7 +40,7 @@ def final_bibs(result, include_all_detected_bibs=True):
     """
     bibs = {}
     if include_all_detected_bibs:
-        for label in result.get('ocr_result', {}).get('<OCR_WITH_REGION>', {}).get('labels', []):
+        for label in ocr_labels(result):
             if label.isdigit():
                 bibs[label] = 'ocr'
     for assoc in result['associations']:

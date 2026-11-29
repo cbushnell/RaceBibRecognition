@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """
-Run bib recognition over several directories, one after another.
+Run bib recognition over several directories.
 
 Cross-platform replacement for the old process_directories.ps1.
+
+By default all directories go to a single main.py run, so they share one runner gallery (a bib
+seen in one folder can tag the same runner in another). Use --separate-galleries when the
+folders are different races; each folder then runs in its own process, as before.
 
 Any arguments not recognised here are forwarded to main.py unchanged.
 
@@ -37,7 +41,10 @@ def parse_args(argv=None):
     )
     parser.add_argument("directories", nargs="*", help="Directories to process")
     parser.add_argument("--dirs-file", help="Text file with one directory per line (# comments allowed)")
-    parser.add_argument("--stop-on-error", action="store_true", help="Stop at the first failing directory")
+    parser.add_argument("--separate-galleries", action="store_true",
+                        help="Run each directory in its own main.py process with its own gallery")
+    parser.add_argument("--stop-on-error", action="store_true",
+                        help="With --separate-galleries: stop at the first failing directory")
     args, passthrough = parser.parse_known_args(argv)
 
     dirs = list(args.directories)
@@ -64,6 +71,22 @@ def run(argv=None, command=None):
     print("Bib Recognition Batch Processor")
     print(BANNER)
     print(f"Total directories to process: {len(dirs)}\n")
+
+    if not args.separate_galleries:
+        existing = [d for d in dirs if Path(d).is_dir()]
+        for d in dirs:
+            if d not in existing:
+                print(f"[WARNING] Directory not found: {d} -- skipping")
+        if not existing:
+            print("[ERROR] None of the directories exist")
+            return 1
+        cmd = [*command, *existing, *passthrough]
+        print(f"Shared gallery across {len(existing)} directories")
+        print(f"Command: {subprocess.list2cmdline(cmd)}\n", flush=True)
+        code = subprocess.call(cmd)
+        print(f"\n{BANNER}\nBatch Processing Complete!\n{BANNER}")
+        print("[SUCCESS]" if code == 0 else f"[ERROR] exit code {code}")
+        return 0 if code == 0 and len(existing) == len(dirs) else 1
 
     results = {}
     for i, d in enumerate(dirs, 1):

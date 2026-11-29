@@ -28,14 +28,15 @@ def parse_extensions(value):
 
 
 def list_files(directory, extensions):
-    files = sorted(p for p in Path(directory).iterdir() if p.is_file())
+    files = sorted(p for p in Path(directory).iterdir() if p.is_file() and not p.name.startswith("."))
     if extensions:
         files = [p for p in files if p.suffix.lower() in extensions]
     return files
 
 
 def subdirectories(directory):
-    return sorted(p for p in Path(directory).iterdir() if p.is_dir())
+    """Photo subfolders; hidden ones such as the .bibcache detection cache are never touched."""
+    return sorted(p for p in Path(directory).iterdir() if p.is_dir() and not p.name.startswith("."))
 
 
 def confirm(message, assume_yes):
