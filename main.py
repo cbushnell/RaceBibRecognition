@@ -27,12 +27,30 @@ Examples:
   %(prog)s race_a race_b --separate-galleries  # different races: match separately
   %(prog)s /path/to/photos --no-metadata --memory-report
   %(prog)s /path/to/photos --no-reid
+
+Events (photos that arrive in batches, e.g. from several photographers):
+  %(prog)s --event race.bibevent photographer_a      # first batch
+  %(prog)s --event race.bibevent photographer_b      # later batch: matched against A, A re-tagged too
+  %(prog)s --event race.bibevent                     # re-match + apply pending updates
+  %(prog)s --event race.bibevent --event-status
         """
     )
 
-    parser.add_argument('directories', nargs='+', type=str,
+    parser.add_argument('directories', nargs='*', type=str,
                         help='One or more directories of race photos. Folders processed together share '
-                             'one runner gallery (treated as the same race) unless --separate-galleries.')
+                             'one runner gallery (treated as the same race) unless --separate-galleries. '
+                             'Optional with --event.')
+
+    g = parser.add_argument_group('events (batches of the same race over time)')
+    g.add_argument('--event', type=str,
+                   help='Event file (created if missing). New folders are added to the event and every '
+                        'photo in it is re-matched; earlier photos are re-tagged when new photos change '
+                        'their tags. Only keywords this tool added are ever removed.')
+    g.add_argument('--event-status', action='store_true',
+                   help='Show the event\'s folders (online/offline), photo counts and pending updates, then exit')
+    g.add_argument('--event-remove-folder', type=str, metavar='DIR',
+                   help='Remove a folder from the event (removing the keywords this tool added to its '
+                        'reachable photos), then exit')
 
     g = parser.add_argument_group('detection')
     g.add_argument('--min-face-confidence', type=float, default=0.8,
@@ -90,8 +108,20 @@ Examples:
 
 def main(argv=None):
     """Main entry point for the application"""
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     start_time = datetime.now()
+
+    if not args.directories and not args.event:
+        parser.error("give at least one directory (or --event to re-match an existing event)")
+    if args.event:
+        if args.overwrite_metadata:
+            parser.error("--overwrite-metadata cannot be used with --event (event runs only change "
+                         "keywords they added themselves)")
+        if args.separate_galleries:
+            parser.error("--separate-galleries cannot be used with --event (an event is one race)")
+    elif args.event_status or args.event_remove_folder:
+        parser.error("--event-status / --event-remove-folder need --event")
 
     image_dirs = [Path(d) for d in args.directories]
     for d in image_dirs:
@@ -101,6 +131,23 @@ def main(argv=None):
         if not d.is_dir():
             print(f"Error: Path is not a directory: {d}")
             return 1
+
+    if args.event and (args.event_status or args.event_remove_folder):
+        from bib_recognition.event import EventStore, format_status
+        if not Path(args.event).exists():
+            print(f"Error: event file not found: {args.event}")
+            return 1
+        event = EventStore(args.event)
+        try:
+            if args.event_remove_folder:
+                from bib_recognition.processor import remove_event_folder
+                r = remove_event_folder(event, args.event_remove_folder, write_metadata=not args.no_metadata)
+                print(f"Removed {r['photos']} photo(s); our keywords removed from {r['keywords_removed_from']}, "
+                      f"left on {r['not_cleaned']} (offline or --no-metadata)")
+            print(format_status(event.status()))
+        finally:
+            event.close()
+        return 0
 
     if args.clear_cache:
         from bib_recognition.cache import DetectionCache
@@ -136,7 +183,15 @@ def main(argv=None):
                       include_all_detected_bibs=not args.only_associated_bibs,
                       overwrite_metadata=args.overwrite_metadata)
     try:
-        if args.separate_galleries and len(image_dirs) > 1:
+        if args.event:
+            from bib_recognition.event import EventStore
+            event = EventStore(args.event)
+            try:
+                results = [processor.process_event(event, image_dirs, write_metadata=not args.no_metadata,
+                                                   include_all_detected_bibs=not args.only_associated_bibs)]
+            finally:
+                event.close()
+        elif args.separate_galleries and len(image_dirs) > 1:
             results = []
             for d in image_dirs:
                 print(f"\n{'#' * 60}\nDIRECTORY {d} (separate gallery)\n{'#' * 60}")

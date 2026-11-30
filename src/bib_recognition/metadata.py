@@ -6,6 +6,49 @@ import os
 from pathlib import Path
 
 
+def _as_text(value):
+    """iptcinfo3 returns stored keywords as bytes; new ones are str. Compare them as text."""
+    if isinstance(value, bytes):
+        return value.decode('utf-8', 'replace')
+    return str(value)
+
+
+def read_keywords(image_path):
+    from iptcinfo3 import IPTCInfo
+
+    info = IPTCInfo(image_path, force=True)
+    return [_as_text(k) for k in (info['keywords'] or [])]
+
+
+def update_bib_keywords(image_path, add=(), remove=()):
+    """
+    Add and remove specific keywords, leaving every other keyword untouched.
+
+    Used by event runs, which only ever remove keywords they previously added themselves.
+
+    Returns:
+        (added, removed): keywords actually added (absent before) and actually removed,
+        or None if the file could not be updated
+    """
+    try:
+        from iptcinfo3 import IPTCInfo
+
+        info = IPTCInfo(image_path, force=True)
+        existing = [_as_text(k) for k in (info['keywords'] or [])]
+        remove = {str(r) for r in remove}
+        kept = [k for k in existing if k not in remove]
+        removed = sorted({k for k in existing if k in remove})
+        added = sorted({str(a) for a in add if a and str(a) not in kept})
+        if not added and not removed:
+            return [], []
+        info['keywords'] = kept + added
+        info.save()
+        return added, removed
+    except Exception as e:
+        print(f"    Error updating metadata of {Path(image_path).name}: {e}")
+        return None
+
+
 def write_bib_numbers_to_metadata(image_path, bib_numbers, metadata_field='keywords',
                                    backup=False, overwrite=False):
     """
@@ -50,14 +93,13 @@ def write_bib_numbers_to_metadata(image_path, bib_numbers, metadata_field='keywo
 
         iptc_field = field_mapping.get(metadata_field, 'keywords')
 
-        # Get existing data
-        existing = info[iptc_field] if info[iptc_field] else []
+        # Get existing data (stored keywords come back as bytes; compare as text)
+        existing = [_as_text(v) for v in (info[iptc_field] or [])]
         if overwrite:
             info[iptc_field] = bib_tags
         else:
-            # Merge existing and new tags, removing duplicates
-            new_values = list(set(existing + bib_tags))
-            info[iptc_field] = new_values
+            # Keep existing order, append only tags not already present
+            info[iptc_field] = existing + [t for t in dict.fromkeys(bib_tags) if t not in existing]
 
         # Save the modified IPTC data
         info.save()

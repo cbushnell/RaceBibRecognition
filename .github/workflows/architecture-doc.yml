@@ -38,5 +38,5 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - name: Unit tests (no model downloads)
-        # Unit tests only need numpy/scipy/scikit-learn/pillow/psutil; avoid installing torch/CUDA wheels in CI.
-        run: uv run --isolated --no-project --with pytest --with numpy --with scipy --with scikit-learn --with pillow --with psutil pytest -q
+        # Unit tests only need numpy/scipy/scikit-learn/pillow/psutil/iptcinfo3; avoid installing torch/CUDA wheels in CI.
+        run: uv run --isolated --no-project --with pytest --with numpy --with scipy --with scikit-learn --with pillow --with psutil --with iptcinfo3 pytest -q

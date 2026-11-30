@@ -24,7 +24,8 @@ from .face_detection import FACE_MODEL_ID, FaceDetector
 from .gallery import RunnerGallery, body_embedding, face_embedding
 from .matching import run_match_rounds
 from .memory import NullMonitor, release_gpu_memory, release_host_memory
-from .metadata import cleanup_artifacts, write_bib_numbers_to_metadata
+from .identity import photo_key
+from .metadata import cleanup_artifacts, update_bib_keywords, write_bib_numbers_to_metadata
 from .ocr import DEFAULT_CANVAS_SIZE, OCR_MODEL_ID, BibOCR, quad_to_bbox
 from .results import exif_orientation, final_bibs, list_images
 
@@ -36,6 +37,44 @@ def parse_bib_range(bib_range):
         return None
     start, end = (int(v) for v in bib_range.split("-"))
     return [start, end]
+
+
+def touch_folder_caches(paths, use_cache=True):
+    """Re-stamp folder-cache entries after we rewrote files (so the next run stays cached)."""
+    by_folder = {}
+    for p in paths:
+        by_folder.setdefault(str(Path(p).parent), []).append(p)
+    for folder, files in by_folder.items():
+        cache_dir = Path(folder) / ".bibcache"
+        if use_cache and cache_dir.is_dir():
+            cache = DetectionCache.open(folder, config_digest="")  # touch() does not depend on the digest
+            if cache is not None:
+                try:
+                    for f in files:
+                        cache.touch(f)
+                finally:
+                    cache.close()
+        cleanup_artifacts(folder)
+
+
+def remove_event_folder(event, folder, write_metadata=True):
+    """Forget a folder in an event; first remove the keywords the pipeline added to its reachable photos."""
+    rows = event.remove_folder(folder)
+    cleaned, not_cleaned, touched = 0, 0, []
+    for row in rows:
+        if not row['owned']:
+            continue
+        if not write_metadata or not Path(row['path']).exists():
+            not_cleaned += 1
+            continue
+        if update_bib_keywords(row['path'], remove=row['owned']) is not None:
+            cleaned += 1
+            touched.append(row['path'])
+        else:
+            not_cleaned += 1
+    event.commit()
+    touch_folder_caches(touched)
+    return {'photos': len(rows), 'keywords_removed_from': cleaned, 'not_cleaned': not_cleaned}
 
 
 class BibRecognitionProcessor:
@@ -358,6 +397,131 @@ class BibRecognitionProcessor:
         if return_results:
             summary['results'] = results
         return summary
+
+    # ------------------------------------------------------------------ events
+
+    def sync_event_tags(self, event, run_id, write_metadata=True):
+        """
+        Write each photo's desired tags where they differ from what was last synced.
+
+        Only keywords the pipeline added itself (owned_tags) are ever removed. Photos that cannot
+        be reached stay pending until a later run finds them.
+
+        Returns:
+            dict with 'new', 'earlier' (lists of (name, added, removed)), 'pending' and 'dry_run'
+        """
+        out = {'new': [], 'earlier': [], 'pending': [], 'dry_run': []}
+        written_paths = []
+        for row in event.pending():
+            desired, synced, owned = set(row['desired']), set(row['synced']), set(row['owned'])
+            to_add = sorted(desired - synced)
+            to_remove = sorted(owned - desired)
+            name = row['filename']
+            bucket = 'new' if row['added_run'] == run_id else 'earlier'
+
+            if not Path(row['path']).exists():
+                if to_add or to_remove:
+                    out['pending'].append((row['path'], to_add, to_remove))
+                continue
+            if not write_metadata:
+                if to_add or to_remove:
+                    out['dry_run'].append((name, to_add, to_remove, bucket))
+                continue
+
+            result = update_bib_keywords(row['path'], add=to_add, remove=to_remove)
+            if result is None:
+                out['pending'].append((row['path'], to_add, to_remove))
+                continue
+            added, removed = result
+            event.mark_synced(row['key'], desired, (owned - set(to_remove)) | set(added))
+            if to_add or to_remove:
+                out[bucket].append((name, to_add, to_remove))
+            if added or removed:
+                written_paths.append(row['path'])
+
+        event.commit()
+        touch_folder_caches(written_paths, self.use_cache)
+        return out
+
+    def process_event(self, event, new_dirs, write_metadata=True, include_all_detected_bibs=True):
+        """
+        Add new folders to an event, re-match every photo in the event, and reconcile tags.
+
+        Earlier photos are not re-detected: their stored records take part in matching even when
+        their folders are offline, so new photos can be tagged from them and vice versa.
+        """
+        new_dirs = [str(Path(d).resolve()) for d in new_dirs]
+        self.stats = Counter()
+        run_id = event.start_run(new_dirs, {
+            'min_face_confidence': self.min_face_confidence, 'min_bib_confidence': self.min_bib_confidence,
+            'bib_range': self.bib_range, 'use_reid': self.use_reid, 'max_rounds': self.max_rounds,
+            'face_match_threshold': self.gallery.threshold, 'body_match_threshold': self.gallery.body_threshold,
+            'include_all_detected_bibs': include_all_detected_bibs, 'detection_config': self.cache_digest,
+        })
+        stats = Counter()
+
+        # 1. Detect new folders (folder cache applies) and store their records in the event
+        errors = []
+        if new_dirs:
+            records, errors, _ = self.detect_directories(new_dirs)
+            for folder in new_dirs:
+                event.register_folder(folder)
+            for record in records:
+                path = Path(record['image_path']).resolve()
+                key = event.resolve_key(photo_key(path), path)
+                stats[event.upsert(key, record, run_id)] += 1
+            event.prune_folders()
+            event.commit()
+            print(f"\nEvent: {stats['new']} new photo(s), {stats['relocated']} relocated, "
+                  f"{stats['updated']} refreshed")
+
+        # 2-3. Match the whole event: one gallery from every photo, then the matching rounds
+        entries = event.records()
+        offline = sum(1 for _, rec in entries if not Path(rec['image_path']).exists())
+        print(f"Matching all {len(entries)} photo(s) in the event"
+              + (f" ({offline} currently offline; their stored detections still count)" if offline else ""))
+        self.reset_gallery()
+        results, match_stats = self.match([rec for _, rec in entries]) if entries else ([], {'rounds': [], 'by_source': {}, 'total': 0})
+
+        # 4. Desired tags per photo, then write the differences
+        for (key, _), result in zip(entries, results):
+            event.set_desired(key, final_bibs(result, include_all_detected_bibs))
+        event.commit()
+        changes = self.sync_event_tags(event, run_id, write_metadata)
+
+        # 5. Report
+        print(f"\n{'=' * 60}\nEVENT TAG UPDATES\n{'=' * 60}")
+
+        def fmt(add, rem):
+            return " ".join([*(f"+{b}" for b in add), *(f"-{b}" for b in rem)]) or "(no change)"
+
+        for name, add, rem in changes['new']:
+            print(f"  ✓ new      {name}: {fmt(add, rem)}")
+        for name, add, rem in changes['earlier']:
+            print(f"  ✎ earlier  {name}: {fmt(add, rem)}")
+        for name, add, rem, bucket in changes['dry_run']:
+            print(f"  · would update ({bucket}) {name}: {fmt(add, rem)}")
+        for path, add, rem in changes['pending']:
+            print(f"  ⏸ pending  {path}: {fmt(add, rem)} (not reachable; applied when the folder is available)")
+
+        stats.update({
+            'photos_in_event': len(entries),
+            'offline_photos': offline,
+            'new_tagged': len(changes['new']),
+            'earlier_changed': len(changes['earlier']),
+            'pending': len(changes['pending']),
+            'dry_run': len(changes['dry_run']),
+            'retroactive_matches': match_stats['total'],
+            'detected': self.stats['detected'],
+            'cached': self.stats['cached'],
+            'errors': len(errors),
+        })
+        event.finish_run(run_id, dict(stats))
+        print(f"\nEvent summary: {len(entries)} photos · new tagged {stats['new_tagged']} · "
+              f"earlier updated {stats['earlier_changed']} · pending {stats['pending']}"
+              + (f" · dry-run changes {stats['dry_run']}" if not write_metadata else ""))
+        return {'success': not errors, 'errors': errors, 'stats': dict(stats), 'changes': changes,
+                'match_rounds': match_stats['rounds']}
 
     def process_directory(self, image_dir, write_metadata=True, include_all_detected_bibs=True,
                           overwrite_metadata=False, return_results=False):
