@@ -82,6 +82,10 @@ flowchart LR
         processor --> metadata
         processor --> results
         processor --> device
+        processor --> event
+        processor --> identity
+        event --> cache
+        event --> identity
         matching --> gallery
         evaluation --> results
         face_detection --> device
@@ -104,16 +108,38 @@ flowchart LR
 | `models/osnet.py` | Vendored OSNet architecture (MIT, torchreid) | 256×128 crops → 512-d | — |
 | `association.py` | Builds runner records, assigns bibs | faces, people, bibs → records | torso band constants |
 | `gallery.py` | Cross-photo identity store + fused matching | records → `(bib, score, source)` | `--face-match-threshold`, `--body-match-threshold` |
+| `event.py` | Event file (sqlite): every photo's record + location, desired/synced/owned tags, folders, runs | records ↔ event | `--event`, `--event-status`, `--event-remove-folder` |
+| `identity.py` | Stable photo key from EXIF capture data + filename + size; survives IPTC writes and moves | path → key | — |
 | `matching.py` | Iterative retroactive rounds with conservative promotion | runners + gallery → matches per round | `--max-rounds`, `--promote-face-score`, `--promote-body-score` |
 | `memory.py` | RSS / NVML / torch peak tracking per stage; host memory release | — | `--memory-report` |
 | `device.py` | CUDA → MPS → CPU; VRAM budget split; onnxruntime provider options; OOM detection | — | `--max-vram-gb` |
-| `metadata.py` | IPTC read/write, artifact cleanup | path + bibs → bool | `--no-metadata`, `--overwrite-metadata`, `--only-associated-bibs` |
+| `metadata.py` | IPTC read/write, `update_bib_keywords` (add/remove specific keywords only), artifact cleanup | path + bibs → bool / (added, removed) | `--no-metadata`, `--overwrite-metadata`, `--only-associated-bibs` |
 | `results.py` | Final bibs per image with provenance; image listing (no model imports) | result → `{bib: source}` | `--only-associated-bibs` |
 | `evaluation.py` | Metrics vs `labels.csv`, annotation (reopens images), HTML report incl. memory + rounds | results + labels → report.html, results.json | — |
 | `scripts/batch_process.py` | Run `main.py` over many dirs | dirs + passthrough args → exit code | `--separate-galleries`, `--dirs-file` |
 | `scripts/split_directory.py` | Split / resplit / combine photo folders | dir → `<dir>_N` subdirs | `--per`, `--ext`, `--dry-run` |
 | `scripts/evaluate.py` | Local evaluation on private images (read-only) | `tests/test_images/` → `eval_output/<run>/` | `--compare-no-reid`, `--labels`, pipeline flags |
 | `scripts/benchmark_memory.py` | RAM slope / stage peaks / VRAM on synthetic photos | N synthetic images → report | `--compare-old`, `--cache`, `--max-vram-gb` |
+
+## Events: batches of the same race over time
+
+```mermaid
+flowchart TD
+    NEW[/"New folder(s)<br/>e.g. photographer B"/] -- "detect (folder .bibcache)" --> KEY["photo_key (identity.py)<br/>EXIF + filename + size"]
+    KEY -- "new / relocated / refreshed" --> EV[("race.bibevent (event.py)<br/>records + embeddings for every photo<br/>desired · synced · owned tags")]
+    EV -- "all records, incl. offline folders" --> MATCH["processor.match<br/>one gallery for the whole event + rounds"]
+    MATCH -- "final_bibs per photo" --> DES["set desired tags"]
+    DES --> SYNC{"desired ≠ synced?"}
+    SYNC -- "reachable" --> WRITE["update_bib_keywords<br/>add desired − synced<br/>remove owned − desired"]
+    SYNC -- "offline" --> PEND["pending until the photo is reachable<br/>(stored path, or found by key in a folder passed later)"]
+    WRITE --> EV
+    WRITE -- "touch" --> CACHE[(".bibcache")]
+```
+
+Keyword ownership: `owned_tags` holds only keywords the pipeline added to a photo that it did not
+already have. Event runs remove keywords only from that set, so user keywords (and tags written by
+earlier non-event runs) are never removed. A keyword the user deletes is not re-added unless the
+desired tags change again.
 
 ## Memory model
 

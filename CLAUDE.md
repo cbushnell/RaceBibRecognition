@@ -12,5 +12,8 @@
   embeddings as float32. Never hardcode a GPU size: VRAM limits go through `device.plan_vram_budget`.
 - `.bibcache/` (per-folder detection cache) must never be committed. Bump `cache.CACHE_VERSION` or add the
   setting to `processor.cache_digest` whenever detection output changes.
+- Events (`event.py`): never remove an IPTC keyword that is not in the photo's `owned_tags`; only keywords
+  the pipeline itself added may be removed. Bump `event.SCHEMA_VERSION` (with a migration) when the event
+  tables change. `*.bibevent` files must never be committed.
 - `src/bib_recognition/models/osnet.py` is vendored from torchreid (MIT). Keep its attribute names unchanged so the
   official checkpoints still load.

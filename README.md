@@ -171,6 +171,32 @@ Re-runs with different matching thresholds (`--min-face-confidence`, `--face-mat
 - `--rebuild-cache`: re-detect everything
 - `--clear-cache`: delete `.bibcache/` from the given folders and exit
 
+#### Adding photos to an event later
+
+When photos of the same race arrive in batches (for example a second photographer delivers a week
+later), keep an **event file**:
+
+```bash
+python main.py --event races/trot-2025.bibevent photographer_a     # first batch: tagged as usual
+python main.py --event races/trot-2025.bibevent photographer_b     # later batch
+```
+
+The second run detects only the new folder, then re-matches **every photo in the event**. Runners from A
+can tag photos in B, and B's photos (say, a bib that was hidden in A) can add tags to A's photos, which are
+updated automatically. You don't need to pass A again.
+
+- **Only the tool's own keywords change.** The event remembers which keywords it added to each photo and
+  only ever removes those. Your own keywords are never touched.
+- **Offline folders still count.** The event stores each photo's detections and embeddings (no pixels), so
+  a moved, unplugged or delivered folder still helps match new photos. Its tag changes are queued; pass the
+  folder again, at any path, and the queued changes are applied. Moved photos are recognised by their EXIF
+  capture data.
+- `python main.py --event race.bibevent` with no folders re-matches and applies queued updates.
+- `--event-status` lists folders (online or offline), photo counts and pending updates.
+- `--no-metadata` with `--event` is a dry run: it prints exactly what would change.
+- `--event-remove-folder DIR` takes a folder out of the event and removes the tool's keywords from its photos.
+- Use one event per race. `--overwrite-metadata` and `--separate-galleries` can't be combined with `--event`.
+
 #### Combining Options
 
 You can combine multiple options together:

@@ -137,3 +137,5 @@ eval_output/
 # Per-folder detection cache written next to photos
 .bibcache/
 *.ipynb
+# Event files (photo detections + tag bookkeeping for a race)
+*.bibevent
