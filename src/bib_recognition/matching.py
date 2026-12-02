@@ -14,6 +14,8 @@ Promotion is deliberately conservative:
 
 from collections import Counter
 
+import numpy as np
+
 from .gallery import body_embedding, face_embedding
 
 
@@ -78,3 +80,67 @@ def run_match_rounds(runners, gallery, max_rounds=3, promote_face=0.75, promote_
             break
 
     return {'rounds': rounds, 'by_source': dict(by_source), 'total': sum(by_source.values())}
+
+
+def _unit(vectors):
+    m = np.asarray(vectors, dtype=np.float32)
+    return m / np.maximum(np.linalg.norm(m, axis=1, keepdims=True), 1e-12)
+
+
+def _min_distance(query, embeddings):
+    """Smallest cosine distance from one embedding to a set of them (inf if either is missing)."""
+    if query is None or not embeddings:
+        return float('inf')
+    return float(1.0 - (_unit(embeddings) @ _unit([query])[0]).max())
+
+
+def resolve_partial_reads(runners, face_threshold, body_threshold, leading_zero_misread=False):
+    """
+    Relabel runners whose OCR bib is a partial read of another runner's longer bib.
+
+    A bib half hidden by an arm or a fold reads as a fragment ("338" for "3384"). Left alone, the
+    same person enters the gallery under two numbers: later body matches between them look
+    ambiguous and are rejected, or go to the fragment. A runner is relabelled only when their
+    number is a contiguous part of a longer bib read elsewhere AND their face or body matches
+    that bib's runners, so a real short bib on a different person keeps its number.
+
+    With leading_zero_misread, a reading starting with 0 is assumed to have a misread first digit:
+    the digits after the zeros are matched against bibs at least as long ("0857" -> "3857"), and if
+    no such runner looks the same, the reading is dropped (bib_number None, 'misread' keeps it) so
+    the runner is matched by face/body like any runner without a readable bib.
+
+    Runners are updated in place: bib_number becomes the full bib and 'partial_read' keeps the
+    fragment. Returns the number of runners relabelled.
+    """
+    def zero_led(bib):
+        return leading_zero_misread and bib.startswith('0')
+
+    by_bib = {}
+    for r in runners:
+        if r.get('bib_number'):
+            by_bib.setdefault(r['bib_number'], []).append(r)
+    faces = {b: [face_embedding(r) for r in rs if face_embedding(r) is not None] for b, rs in by_bib.items()}
+    bodies = {b: [body_embedding(r) for r in rs if body_embedding(r) is not None] for b, rs in by_bib.items()}
+
+    relabelled = 0
+    for short in [b for b in by_bib if b.isdigit()]:
+        if zero_led(short):
+            core = short.lstrip('0')
+            longer = [b for b in by_bib if not zero_led(b) and core and len(b) >= len(short) and core in b]
+        else:
+            longer = [b for b in by_bib if not zero_led(b) and len(b) > len(short) and short in b]
+        for runner in by_bib[short]:
+            best, best_score = None, float('inf')
+            for bib in longer:
+                # normalized like gallery.identify_runner_fused: distance / threshold, match < 1
+                score = min(_min_distance(face_embedding(runner), faces[bib]) / face_threshold,
+                            _min_distance(body_embedding(runner), bodies[bib]) / body_threshold)
+                if score < best_score:
+                    best, best_score = bib, score
+            if best is not None and best_score < 1.0:
+                runner.update(bib_number=best, partial_read=short)
+                relabelled += 1
+            elif zero_led(short):
+                runner.update(bib_number=None, bib_bbox=None, misread=short)
+                runner['confidence'] = {**runner.get('confidence', {}), 'is_confident': False}
+    return relabelled

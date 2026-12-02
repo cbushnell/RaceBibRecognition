@@ -7,7 +7,7 @@ Automated race bib number detection and tagging system using computer vision and
 - **OCR Detection**: Uses EasyOCR for text detection and bib number recognition
 - **Face Recognition**: InsightFace for detecting and matching runners across multiple photos
 - **Body Re-Identification**: torchvision person detection + OSNet ReID embeddings as a fallback when a face is hidden, turned away, or only matches weakly
-- **Confidence Tracking**: Automatically updates bib numbers based on confidence scores
+- **Visible bibs always win**: a bib read in a photo is always tagged there; a look-alike runner never relabels or removes another bib (both stay in the gallery)
 - **Metadata Tagging**: Writes bib numbers to IPTC keywords for easy photo organization
 - **Retroactive Identification**: Identifies runners in photos without visible bibs, in repeated rounds so
   matches can chain across photos
@@ -107,9 +107,26 @@ python main.py /path/to/photos --only-associated-bibs
 - Filter bib numbers to only include those within a specific range
 - Format: `start-end` (e.g., `3000-4000`)
 - Useful for races with multiple categories or divisions
+- A wide range (e.g. `0-9999` for 1–4 digit bibs) also admits partial reads of half-hidden bibs ("338"
+  for "3384"). A fragment is relabelled to the full bib when that runner's face or body matches the
+  full bib's runner, so the same person is not split across two numbers; real short bibs are kept.
 ```bash
 python main.py /path/to/photos --bib-range 3000-4000
 ```
+
+**`--exclude-bibs`**
+- Comma-separated numbers that are never treated as bibs, such as the year printed on every bib or banner
+- Applied at matching time, so changing it needs no re-detection and also cleans up an existing event
+```bash
+python main.py /path/to/photos --bib-range 1000-9999 --exclude-bibs 2025,2026
+```
+
+**`--leading-zero-misread`**
+- For races whose bibs are never zero-padded: a reading that starts with 0 is treated as a misread first digit
+- The close-up re-read takes any confident reading without the leading zero; failing that, "0857" becomes
+  "3857" if that runner looks like 3857's runner, otherwise the reading is dropped and the runner is
+  matched by face/body. Zero-led numbers are never tagged as read.
+- Off by default. Turning it on re-detects once (the close-up re-read changes).
 
 #### Re-identification Options
 
@@ -131,6 +148,12 @@ python main.py /path/to/photos --body-match-threshold 0.25
 ```
 
 #### Matching rounds
+
+**`--no-length-tiebreak`**
+- By default, when a runner looks almost equally like two bibs by clothing (within 10%), the match goes to
+  the bib that is strictly longer than every other near-tied bib ("3827" over "7"), since a short read is
+  often part of a longer bib. Equal-length ties (e.g. teammates in identical shirts) are still rejected.
+  This flag rejects every near-tie instead.
 
 **`--max-rounds`** (default: `3`)
 - After the first retroactive pass, confident matches are added to the gallery and matching runs again, so

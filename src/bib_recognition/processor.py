@@ -22,12 +22,13 @@ from .cache import DetectionCache, config_hash
 from .device import apply_torch_budget, cuda_available, is_out_of_memory, plan_vram_budget
 from .face_detection import FACE_MODEL_ID, FaceDetector
 from .gallery import RunnerGallery, body_embedding, face_embedding
-from .matching import run_match_rounds
+from .matching import resolve_partial_reads, run_match_rounds
 from .memory import NullMonitor, release_gpu_memory, release_host_memory
 from .identity import photo_key
 from .metadata import cleanup_artifacts, update_bib_keywords, write_bib_numbers_to_metadata
 from .ocr import DEFAULT_CANVAS_SIZE, OCR_MODEL_ID, BibOCR, quad_to_bbox
-from .results import exif_orientation, final_bibs, list_images
+from .results import (exif_orientation, final_bibs, list_images, parse_bib_list, without_bibs,
+                      without_zero_led_labels)
 
 MIN_OCR_CANVAS = 1280
 
@@ -80,17 +81,20 @@ def remove_event_folder(event, folder, write_metadata=True):
 class BibRecognitionProcessor:
     """Main processor for race bib recognition"""
 
-    def __init__(self, min_face_confidence=0.8, min_bib_confidence=0.5, bib_range=None,
+    def __init__(self, min_face_confidence=0.8, min_bib_confidence=0.5, bib_range=None, exclude_bibs=None,
                  use_reid=True, min_person_confidence=0.6,
                  face_match_threshold=0.4, body_match_threshold=0.3,
                  max_rounds=3, promote_face_score=0.75, promote_body_score=0.5,
                  ocr_canvas_size=DEFAULT_CANVAS_SIZE, max_vram_gb=None, half_precision=False,
-                 use_cache=True, rebuild_cache=False, monitor=None):
+                 use_cache=True, rebuild_cache=False, monitor=None, leading_zero_misread=False,
+                 length_tiebreak=True):
         """
         Args:
             min_face_confidence: Minimum confidence for face detection (default: 0.8)
             min_bib_confidence: Minimum confidence for bib OCR (default: 0.5)
             bib_range: "start-end" range of bib numbers to consider
+            exclude_bibs: numbers never treated as bibs, e.g. "2025,2026" (years printed on bibs);
+                applied at matching time, so changing it needs no re-detection
             use_reid: Detect people and use body ReID as a matching fallback (default: True)
             min_person_confidence: Minimum confidence for person detection (default: 0.6)
             face_match_threshold / body_match_threshold: max gallery match distances
@@ -101,6 +105,9 @@ class BibRecognitionProcessor:
             max_vram_gb: VRAM budget in GB; None = auto (free VRAM minus 10%); ignored without CUDA
             half_precision: fp16 autocast for the person detector and ReID on CUDA
             use_cache / rebuild_cache: per-folder detection cache behaviour
+            leading_zero_misread: readings starting with 0 are misreads: re-read them, then resolve
+                them against longer bibs or drop them (never tagged as read)
+            length_tiebreak: break near-tied body matches in favour of a strictly longer bib
             monitor: memory.MemoryMonitor (optional)
         """
         self.monitor = monitor or NullMonitor()
@@ -123,12 +130,18 @@ class BibRecognitionProcessor:
         else:
             reid_models = []
 
-        self.gallery = RunnerGallery(threshold=face_match_threshold, body_threshold=body_match_threshold)
+        self.gallery = RunnerGallery(threshold=face_match_threshold, body_threshold=body_match_threshold,
+                                     length_tiebreak=length_tiebreak)
         self.min_face_confidence = min_face_confidence
         self.min_bib_confidence = min_bib_confidence
         self.bib_range = parse_bib_range(bib_range)
+        self.exclude_bibs = (parse_bib_list(exclude_bibs) if exclude_bibs is None or isinstance(exclude_bibs, str)
+                             else {str(b) for b in exclude_bibs})
+        if self.exclude_bibs:
+            print(f"Ignoring numbers: {', '.join(sorted(self.exclude_bibs))}")
+        self.leading_zero_misread = leading_zero_misread
         self.ocr = BibOCR(bib_range=self.bib_range, min_bib_confidence=min_bib_confidence,
-                          canvas_size=ocr_canvas_size)
+                          canvas_size=ocr_canvas_size, leading_zero_misread=leading_zero_misread)
 
         self.max_rounds = max_rounds
         self.promote_face_score = promote_face_score
@@ -141,7 +154,9 @@ class BibRecognitionProcessor:
             models=[OCR_MODEL_ID, FACE_MODEL_ID, *reid_models],
             bib_range=self.bib_range, min_bib_confidence=min_bib_confidence,
             ocr_canvas_size=ocr_canvas_size, half_precision=half_precision and cuda_available(),
-            refine=True,
+            refine=2,  # 2: refinement never shortens a reading or adds a leading zero
+            # only when on, so existing caches stay valid for the default
+            **({'leading_zero_misread': True} if leading_zero_misread else {}),
         )
 
     # ------------------------------------------------------------------ stage 1: detection
@@ -293,11 +308,21 @@ class BibRecognitionProcessor:
             (results, match_stats); each result is a shallow copy of its record plus 'associations'
         """
         with self.monitor.stage("matching"):
+            records = [without_bibs(rec, self.exclude_bibs) for rec in records]
+            if self.leading_zero_misread:
+                records = [without_zero_led_labels(rec) for rec in records]
             results = [{**rec, 'associations': self.associate(rec)} for rec in records]
             runners = [a for r in results for a in r['associations']]
+            partial = resolve_partial_reads(runners, self.gallery.threshold, self.gallery.body_threshold,
+                                            leading_zero_misread=self.leading_zero_misread)
+            misread = sum(1 for a in runners if a.get('misread'))
 
             print(f"\n{'=' * 60}\nGALLERY + MATCHING\n{'=' * 60}")
             print(f"Adding {len(runners)} runner records from {len(results)} images to the gallery...")
+            if partial:
+                print(f"Relabelled {partial} partial bib read(s) (e.g. 338 → 3384) to the matching full bib")
+            if misread:
+                print(f"Dropped {misread} unresolved zero-led reading(s); those runners are matched by face/body")
             self.gallery.add_associations(runners)
             print(f"Known runners: {self.gallery.get_runner_count()}  "
                   f"unknown: {self.gallery.get_unknown_runner_count()}")
@@ -345,7 +370,8 @@ class BibRecognitionProcessor:
         """Start a fresh gallery with the same thresholds (e.g. between separate runs)."""
         self.gallery = RunnerGallery(threshold=self.gallery.threshold,
                                      body_threshold=self.gallery.body_threshold,
-                                     body_ratio=self.gallery.body_ratio)
+                                     body_ratio=self.gallery.body_ratio,
+                                     length_tiebreak=self.gallery.length_tiebreak)
 
     def process_directories(self, image_dirs, write_metadata=True, include_all_detected_bibs=True,
                             overwrite_metadata=False, return_results=False):
@@ -434,6 +460,9 @@ class BibRecognitionProcessor:
                 continue
             added, removed = result
             event.mark_synced(row['key'], desired, (owned - set(to_remove)) | set(added))
+            # Commit per photo: if the run dies mid-sync, keywords already written stay recorded as
+            # ours (owned_tags). Otherwise a re-run would see them as pre-existing and never remove them.
+            event.commit()
             if to_add or to_remove:
                 out[bucket].append((name, to_add, to_remove))
             if added or removed:
@@ -454,7 +483,9 @@ class BibRecognitionProcessor:
         self.stats = Counter()
         run_id = event.start_run(new_dirs, {
             'min_face_confidence': self.min_face_confidence, 'min_bib_confidence': self.min_bib_confidence,
-            'bib_range': self.bib_range, 'use_reid': self.use_reid, 'max_rounds': self.max_rounds,
+            'bib_range': self.bib_range, 'exclude_bibs': sorted(self.exclude_bibs),
+            'leading_zero_misread': self.leading_zero_misread,
+            'length_tiebreak': self.gallery.length_tiebreak, 'use_reid': self.use_reid, 'max_rounds': self.max_rounds,
             'face_match_threshold': self.gallery.threshold, 'body_match_threshold': self.gallery.body_threshold,
             'include_all_detected_bibs': include_all_detected_bibs, 'detection_config': self.cache_digest,
         })

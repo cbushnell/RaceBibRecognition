@@ -14,7 +14,7 @@ flowchart TD
 
     subgraph Detect["1 · Detect — processor.detect_directories (one decoded image alive at a time)"]
         CACHE[("&lt;folder&gt;/.bibcache/detections.sqlite<br/>cache.py · keyed by filename + size + mtime + detection config")]
-        OCR["BibOCR (ocr.py)<br/>EasyOCR detect (canvas --ocr-canvas-size) → range/confidence filter<br/>→ crop+upscale refine"]
+        OCR["BibOCR (ocr.py)<br/>EasyOCR detect (canvas --ocr-canvas-size) → range/confidence filter<br/>→ crop+upscale refine (never shortens a reading or adds a leading zero;<br/>--leading-zero-misread: any confident non-zero-led re-read replaces a zero-led one)"]
         FACE["FaceDetector (face_detection.py)<br/>InsightFace buffalo_l: detection + recognition only<br/>bbox + float32 ArcFace embedding"]
         PERSON["PersonDetector (person_reid.py)<br/>Faster R-CNN MobileNetV3, score ≥ 0.3"]
         REID["ReIDEmbedder (person_reid.py)<br/>OSNet x1.0 / MSMT17 → float32 body embedding"]
@@ -25,13 +25,15 @@ flowchart TD
     end
 
     subgraph Match["2–3 · Associate + match — processor.match"]
+        EXCL["results.without_bibs<br/>drop --exclude-bibs numbers (e.g. years)<br/>also from cached / event records"]
         ASSOC["associate_people_with_bibs (association.py)<br/>current thresholds · face → person · bib → torso, else face proximity"]
-        GAL["RunnerGallery (gallery.py)<br/>face KNN + body KNN per bib<br/>OCR-confidence relabelling (face only)"]
+        GAL["RunnerGallery (gallery.py)<br/>face KNN + body KNN per bib (ratio test; near-tie → strictly longer bib, --no-length-tiebreak)<br/>append-only: every OCR-read bib keeps its own entry (look-alikes never relabel or remove a bib)"]
+        PARTIAL["resolve_partial_reads (matching.py)<br/>fragment bib (338) on a runner who looks like a longer bib's runner (3384) → relabel to full bib<br/>--leading-zero-misread: 0857 → 3857 if same runner, else dropped (runner matched by face/body)"]
         ROUNDS["run_match_rounds (matching.py)<br/>identify_runner_fused per round<br/>promote confident matches → next round (--max-rounds)"]
     end
 
     subgraph Write["4 · Metadata — processor.write_metadata"]
-        META["write_bib_numbers_to_metadata (metadata.py)<br/>IPTC keywords via results.final_bibs"]
+        META["write_bib_numbers_to_metadata (metadata.py)<br/>IPTC keywords via results.final_bibs<br/>_open_iptc: ignore blind-scan junk when no real IPTC record; drop oversized binary datasets"]
         CLEAN["cleanup_artifacts (metadata.py)"]
     end
 
@@ -39,8 +41,8 @@ flowchart TD
     CACHE -- "hit" --> REC
     CACHE -- "miss: decode image" --> OCR & FACE & PERSON
     REC -- "store" --> CACHE
-    REC --> ASSOC
-    ASSOC -- "runner records {face?, person?, bib?}" --> GAL
+    REC --> EXCL --> ASSOC
+    ASSOC -- "runner records {face?, person?, bib?}" --> PARTIAL --> GAL
     GAL --> ROUNDS
     ROUNDS -- "retroactive bibs + source + round" --> META
     ASSOC -- "OCR bibs" --> META
@@ -100,21 +102,21 @@ flowchart LR
 | Module | Role | Inputs → Outputs | Key knobs |
 |---|---|---|---|
 | `main.py` | CLI, argument parsing | argv → exit code | all flags below |
-| `processor.py` | Stages: detect (cached) → associate → match rounds → metadata | dirs → stats, IPTC writes | `--separate-galleries` |
+| `processor.py` | Stages: detect (cached) → exclude numbers → associate → match rounds → metadata | dirs → stats, IPTC writes | `--separate-galleries`, `--exclude-bibs` |
 | `cache.py` | Per-folder sqlite detection cache, no pixels, no pickle | path ↔ record | `--no-cache`, `--rebuild-cache`, `--clear-cache` |
-| `ocr.py` | Bib text detection + refinement | RGB array → quad boxes, labels, confidences | `--min-bib-confidence`, `--bib-range`, `--ocr-canvas-size` |
+| `ocr.py` | Bib text detection + refinement (`is_degraded_reading`: refinement never shortens a reading or adds a leading zero) | RGB array → quad boxes, labels, confidences | `--min-bib-confidence`, `--bib-range`, `--ocr-canvas-size`, `--leading-zero-misread` |
 | `face_detection.py` | Face boxes + ArcFace embeddings (det + rec models only) | RGB array → `[{bbox, confidence, embedding}]` | `--min-face-confidence` (applied in association) |
 | `person_reid.py` | Person boxes + OSNet body embeddings | PIL image → `[{bbox, confidence, embedding}]` | `--min-person-confidence` (applied in association), `--no-reid`, `--half-precision` |
 | `models/osnet.py` | Vendored OSNet architecture (MIT, torchreid) | 256×128 crops → 512-d | — |
 | `association.py` | Builds runner records, assigns bibs | faces, people, bibs → records | torso band constants |
-| `gallery.py` | Cross-photo identity store + fused matching | records → `(bib, score, source)` | `--face-match-threshold`, `--body-match-threshold` |
+| `gallery.py` | Cross-photo identity store (append-only per bib: a look-alike never relabels or removes another bib) + fused matching; body near-ties go to a strictly longer bib (`_break_length_tie`) | records → `(bib, score, source)` | `--face-match-threshold`, `--body-match-threshold`, `--no-length-tiebreak` |
 | `event.py` | Event file (sqlite): every photo's record + location, desired/synced/owned tags, folders, runs | records ↔ event | `--event`, `--event-status`, `--event-remove-folder` |
 | `identity.py` | Stable photo key from EXIF capture data + filename + size; survives IPTC writes and moves | path → key | — |
-| `matching.py` | Iterative retroactive rounds with conservative promotion | runners + gallery → matches per round | `--max-rounds`, `--promote-face-score`, `--promote-body-score` |
+| `matching.py` | Partial-read resolution (fragment → full bib when face/body match; zero-led reads resolved or dropped), then iterative retroactive rounds with conservative promotion | runners + gallery → matches per round | `--max-rounds`, `--promote-face-score`, `--promote-body-score`, `--leading-zero-misread` |
 | `memory.py` | RSS / NVML / torch peak tracking per stage; host memory release | — | `--memory-report` |
 | `device.py` | CUDA → MPS → CPU; VRAM budget split; onnxruntime provider options; OOM detection | — | `--max-vram-gb` |
-| `metadata.py` | IPTC read/write, `update_bib_keywords` (add/remove specific keywords only), artifact cleanup | path + bibs → bool / (added, removed) | `--no-metadata`, `--overwrite-metadata`, `--only-associated-bibs` |
-| `results.py` | Final bibs per image with provenance; image listing (no model imports) | result → `{bib: source}` | `--only-associated-bibs` |
+| `metadata.py` | IPTC read/write via `_open_iptc` (ignores iptcinfo3's blind-scan matches when the JPEG has no real 0x0404 IPTC resource; drops oversized binary datasets so a re-save repairs files), `update_bib_keywords` (add/remove specific keywords only), `repair_iptc`, artifact cleanup | path + bibs → bool / (added, removed) | `--no-metadata`, `--overwrite-metadata`, `--only-associated-bibs` |
+| `results.py` | Final bibs per image with provenance; `without_bibs` drops excluded numbers at matching time; image listing (no model imports) | result → `{bib: source}` | `--only-associated-bibs`, `--exclude-bibs` |
 | `evaluation.py` | Metrics vs `labels.csv`, annotation (reopens images), HTML report incl. memory + rounds | results + labels → report.html, results.json | — |
 | `scripts/batch_process.py` | Run `main.py` over many dirs | dirs + passthrough args → exit code | `--separate-galleries`, `--dirs-file` |
 | `scripts/split_directory.py` | Split / resplit / combine photo folders | dir → `<dir>_N` subdirs | `--per`, `--ext`, `--dry-run` |
@@ -132,7 +134,7 @@ flowchart TD
     DES --> SYNC{"desired ≠ synced?"}
     SYNC -- "reachable" --> WRITE["update_bib_keywords<br/>add desired − synced<br/>remove owned − desired"]
     SYNC -- "offline" --> PEND["pending until the photo is reachable<br/>(stored path, or found by key in a folder passed later)"]
-    WRITE --> EV
+    WRITE -- "commit per photo" --> EV
     WRITE -- "touch" --> CACHE[(".bibcache")]
 ```
 
@@ -140,6 +142,10 @@ Keyword ownership: `owned_tags` holds only keywords the pipeline added to a phot
 already have. Event runs remove keywords only from that set, so user keywords (and tags written by
 earlier non-event runs) are never removed. A keyword the user deletes is not re-added unless the
 desired tags change again.
+
+Crash safety: the event is committed after each photo's keywords are written, so a run killed mid-sync keeps
+ownership of every keyword it already wrote, and a re-run continues with the remaining photos. Detection is
+resumable too, through the per-photo `.bibcache` entries.
 
 ## Memory model
 
@@ -175,7 +181,8 @@ flowchart LR
 
 Promotion between rounds: `face`/`fused` matches with score ≤ `--promote-face-score` add their face (and
 body) embedding; `body` matches need score ≤ `--promote-body-score` and add only their body embedding.
-Promoted embeddings carry no OCR confidence, so they never relabel a bib.
+Promoted embeddings are appended under the matched bib; no gallery entry ever relabels or removes another bib.
+A runner whose own bib was read is never re-matched, so a visible bib is always tagged on its photo.
 
 Body embeddings describe clothing, so they are only valid within one race: folders passed together
 share one gallery and are treated as the same race (`--separate-galleries` otherwise).

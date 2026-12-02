@@ -59,6 +59,12 @@ Events (photos that arrive in batches, e.g. from several photographers):
                    help='Minimum confidence for bib OCR (default: 0.5)')
     g.add_argument('--bib-range', type=str,
                    help='Only add bib numbers within the associated range to metadata. (ex. 3000-4000)')
+    g.add_argument('--exclude-bibs', type=str, metavar='N[,N...]',
+                   help='Comma-separated numbers never treated as bibs, e.g. years printed on bibs or '
+                        'banners (ex. 2025,2026). Changing it needs no re-detection.')
+    g.add_argument('--leading-zero-misread', action='store_true',
+                   help='Treat readings that start with 0 as misreads (for races without zero-padded bibs): '
+                        're-read them, then relabel to a matching longer bib (0857 -> 3857) or drop them')
     g.add_argument('--no-reid', action='store_true',
                    help='Disable person detection / body ReID fallback (face-only matching)')
     g.add_argument('--min-person-confidence', type=float, default=0.6,
@@ -75,6 +81,9 @@ Events (photos that arrive in batches, e.g. from several photographers):
                    help='Max normalized score for a face/fused match to seed later rounds (default: 0.75)')
     g.add_argument('--promote-body-score', type=float, default=0.5,
                    help='Max normalized score for a body-only match to seed later rounds (default: 0.5)')
+    g.add_argument('--no-length-tiebreak', action='store_true',
+                   help='Reject every near-tied body match instead of preferring a strictly longer bib '
+                        '(e.g. 3827 over 7 when the runner looks equally like both)')
     g.add_argument('--separate-galleries', action='store_true',
                    help='Match each directory on its own (use when folders are different races)')
 
@@ -164,6 +173,7 @@ def main(argv=None):
         min_face_confidence=args.min_face_confidence,
         min_bib_confidence=args.min_bib_confidence,
         bib_range=args.bib_range,
+        exclude_bibs=args.exclude_bibs,
         use_reid=not args.no_reid,
         min_person_confidence=args.min_person_confidence,
         face_match_threshold=args.face_match_threshold,
@@ -177,6 +187,8 @@ def main(argv=None):
         use_cache=not args.no_cache,
         rebuild_cache=args.rebuild_cache,
         monitor=monitor,
+        leading_zero_misread=args.leading_zero_misread,
+        length_tiebreak=not args.no_length_tiebreak,
     )
 
     run_kwargs = dict(write_metadata=not args.no_metadata,

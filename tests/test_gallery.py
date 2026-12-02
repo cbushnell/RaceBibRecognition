@@ -71,7 +71,7 @@ def test_ambiguous_body_rejected():
     assert bib is None  # two bibs look equally similar -> refuse to guess
 
 
-def test_body_only_runner_counts_and_relabel_uses_face_only():
+def test_body_only_runner_counts_and_lookalike_body_keeps_both_bibs():
     g = RunnerGallery()
     body = unit(1)
     g.add_runner('300', None, conf(0.6), body_embedding=body)
@@ -81,12 +81,20 @@ def test_body_only_runner_counts_and_relabel_uses_face_only():
     assert set(g.body_gallery) == {'300', '301'}
 
 
-def test_face_relabel_prefers_higher_ocr_confidence():
+@pytest.mark.parametrize('first, second', [(0.5, 0.9), (0.9, 0.5)])
+def test_lookalike_face_appends_and_never_removes_a_read_bib(first, second):
     g = RunnerGallery()
     face = unit(1)
-    g.add_runner('123', face, conf(0.5))
-    g.add_runner('128', unit(2, face, 0.01), conf(0.9))
-    assert set(g.gallery) == {'128'}
+    lookalike = unit(2, face, 0.01)
+    g.add_runner('123', face, conf(first))
+    g.add_runner('128', lookalike, conf(second))
+    assert set(g.gallery) == {'123', '128'}
+    assert g.get_runner_count() == 2
+    assert g.bib_confidence['123']['confidence'] == first
+    assert g.bib_confidence['128']['confidence'] == second
+    # Each read view is still matched to its own bib.
+    assert g.identify_runner(face)[0] == '123'
+    assert g.identify_runner(lookalike)[0] == '128'
 
 
 def test_identify_runner_face_api_unchanged(gallery):
@@ -114,3 +122,35 @@ def test_add_associations_handles_body_only_records():
     g.add_associations(records)
     assert g.get_runner_count() == 1
     assert g.get_unknown_runner_count() == 1
+
+
+def _near_tie(bibs, length_tiebreak=True):
+    g = RunnerGallery(body_threshold=0.3, body_ratio=0.9, length_tiebreak=length_tiebreak)
+    base = unit(7)
+    g.add_runner(list(bibs), [None] * len(bibs), [conf()] * len(bibs),
+                 [unit(8 + i, base, 0.02) for i in range(len(bibs))])
+    return g.identify_runner_fused([None], [base])[0]
+
+
+def test_near_tie_prefers_strictly_longer_bib():
+    bib, score, source = _near_tie(['7', '3827'])
+    assert bib == '3827' and source == 'body' and score < 1.0
+
+
+def test_near_tie_between_equal_length_bibs_is_still_rejected():
+    assert _near_tie(['3826', '3827'])[0] is None          # e.g. teammates in identical shirts
+    g = RunnerGallery(body_threshold=0.3, body_ratio=0.9)
+    base, shirt = unit(7), unit(8, unit(7), 0.02)
+    g.add_runner(['7', '3826', '3827'], [None] * 3, [conf()] * 3, [unit(9, base, 0.02), shirt, shirt])
+    assert g.identify_runner_fused([None], [base])[0][0] is None  # longest is not unique
+
+
+def test_length_tiebreak_can_be_turned_off():
+    assert _near_tie(['7', '3827'], length_tiebreak=False)[0] is None
+
+
+def test_clearly_closer_short_bib_still_wins():
+    g = RunnerGallery(body_threshold=0.3, body_ratio=0.9)
+    base = unit(7)
+    g.add_runner(['7', '3827'], [None, None], [conf(), conf()], [base, unit(9, base, 0.15)])
+    assert g.identify_runner_fused([None], [base])[0][0] == '7'

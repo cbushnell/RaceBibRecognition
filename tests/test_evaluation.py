@@ -82,3 +82,12 @@ def test_report_end_to_end(tmp_path):
     assert "&lt;b&gt;a.jpg" in page and "<b>a.jpg" not in page  # filenames escaped
     assert "Download labels.csv" in page and "4321" in page   # missed bib shown
     assert (tmp_path / "out" / "results.json").is_file()
+
+
+def test_without_bibs_drops_excluded_numbers_only():
+    from bib_recognition.results import parse_bib_list, without_bibs
+    rec = {'bib_boxes': [{'number': '2026'}, {'number': '3437'}], 'ocr_labels': ['2026', '3437', '2026']}
+    out = without_bibs(rec, parse_bib_list(' 2025, 2026 ,'))
+    assert [b['number'] for b in out['bib_boxes']] == ['3437'] and out['ocr_labels'] == ['3437']
+    assert len(rec['bib_boxes']) == 2  # input record untouched
+    assert without_bibs(rec, set()) is rec

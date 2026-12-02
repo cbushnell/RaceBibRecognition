@@ -17,7 +17,7 @@ class BibOCR:
     """Handles OCR operations for bib number detection using EasyOCR"""
 
     def __init__(self, languages=['en'], gpu=None, bib_range=None, min_bib_confidence=0.5,
-                 canvas_size=DEFAULT_CANVAS_SIZE):
+                 canvas_size=DEFAULT_CANVAS_SIZE, leading_zero_misread=False):
         """
         Initialize the OCR model
 
@@ -25,8 +25,11 @@ class BibOCR:
             languages: List of language codes for EasyOCR (default: ['en'])
             gpu: Use CUDA if available (default: auto)
             canvas_size: Max side EasyOCR's text detector works at (default: 2560)
+            leading_zero_misread: treat readings starting with 0 as misreads; refinement then
+                prefers any confident reading without the leading zero
         """
         self.canvas_size = canvas_size
+        self.leading_zero_misread = leading_zero_misread
         if gpu is None:
             from .device import cuda_available
             gpu = cuda_available()
@@ -131,11 +134,20 @@ class BibOCR:
                        if text.isdigit() and (not self.bib_range
                                               or self.bib_range[0] <= int(text) <= self.bib_range[1])]
 
+            # Never let the close-up replace a reading with a shorter or zero-led one: with a wide
+            # --bib-range, a partial read ("857", "0857" for "3857") would otherwise win on confidence.
+            numbers = [n for n in numbers if not is_degraded_reading(n['text'], original_number)]
+            zero_led = self.leading_zero_misread and original_number.startswith('0')
+            if zero_led:
+                numbers = [n for n in numbers if not n['text'].startswith('0')]
+
             if numbers:
                 max_confidence_number = max(numbers, key=lambda num: num['conf'])
 
-                # If the model is more confident in the new detection, return it
-                if max_confidence_number['conf'] > confidence:
+                # If the model is more confident in the new detection, return it. A zero-led
+                # original is assumed wrong, so any confident replacement wins.
+                if max_confidence_number['conf'] > confidence or \
+                        (zero_led and max_confidence_number['conf'] >= self.min_bib_confidence):
                     return max_confidence_number['text']
 
                 return original_number
@@ -147,6 +159,13 @@ class BibOCR:
                 raise
             print(f"    Warning: Bib refinement failed: {e}")
             return None
+
+
+def is_degraded_reading(refined, original):
+    """True if a refined reading loses digits, or gains a leading zero, relative to the original."""
+    if not original.isdigit():
+        return False
+    return len(refined) < len(original) or (refined.startswith('0') and not original.startswith('0'))
 
 
 def quad_to_bbox(quad_box):

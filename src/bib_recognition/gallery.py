@@ -73,11 +73,13 @@ class EmbeddingIndex:
 
 class RunnerGallery:
     """
-    Gallery of runners keyed by bib number, with confidence tracking so that a later,
-    more confident OCR reading can relabel a runner.
+    Gallery of runners keyed by bib number. Every OCR-read bib keeps its own entry: a face that
+    looks like another bib's runner is appended under its own bib and never relabels or removes
+    the other one (look-alikes may both match later photos; nearest view wins).
     """
 
-    def __init__(self, threshold=0.4, metric='cosine', body_threshold=0.3, body_ratio=0.9):
+    def __init__(self, threshold=0.4, metric='cosine', body_threshold=0.3, body_ratio=0.9,
+                 length_tiebreak=True):
         """
         Args:
             threshold: face distance threshold for a match (default: 0.4)
@@ -85,10 +87,14 @@ class RunnerGallery:
             body_threshold: body ReID distance threshold for a match (default: 0.3)
             body_ratio: body match is rejected as ambiguous unless
                         best_distance < body_ratio * second_best_bib_distance (default: 0.9)
+            length_tiebreak: in such a near-tie, pick the bib that is strictly longer than every
+                        other near-tied bib (a short read is often part of a longer bib); bibs of
+                        equal length (e.g. teammates in identical shirts) are still rejected
         """
         self.threshold = threshold
         self.body_threshold = body_threshold
         self.body_ratio = body_ratio
+        self.length_tiebreak = length_tiebreak
         self.metric = metric
 
         self.gallery = {}       # bib -> list of face embeddings
@@ -115,11 +121,6 @@ class RunnerGallery:
             index.build((r['id'], r['representative_embedding'])
                         for r in self.unknown_runners if r['modality'] == modality)
 
-    def _remove_bib(self, bib):
-        self.gallery.pop(bib, None)
-        self.body_gallery.pop(bib, None)
-        self.bib_confidence.pop(bib, None)
-
     # ------------------------------------------------------------------ matching
 
     def _match_faces(self, embeddings):
@@ -142,9 +143,24 @@ class RunnerGallery:
             if not ranked or ranked[0][1] >= self.body_threshold:
                 continue
             if len(ranked) > 1 and ranked[0][1] >= self.body_ratio * ranked[1][1]:
+                winner = self._break_length_tie(ranked) if self.length_tiebreak else None
+                if winner is not None:
+                    results[i] = winner
                 continue
             results[i] = ranked[0]
         return results
+
+    def _break_length_tie(self, ranked):
+        """
+        ranked: (bib, distance) ascending, one per bib, with a failed ratio test. The near-tied
+        bibs are those within the ratio of the best and under the threshold; the unique longest of
+        them wins, else None.
+        """
+        best = ranked[0][1]
+        tied = [(bib, d) for bib, d in ranked if d < self.body_threshold and best >= self.body_ratio * d]
+        longest = max(len(bib) for bib, _ in tied)
+        winners = [t for t in tied if len(t[0]) == longest]
+        return winners[0] if len(winners) == 1 else None
 
     def identify_runner(self, face_embedding):
         """
@@ -203,8 +219,9 @@ class RunnerGallery:
 
     def add_runner(self, bib_number, face_embedding, confidence_info=None, body_embedding=None):
         """
-        Add runner(s) to the gallery with confidence tracking. If a face already matches a
-        runner under a different bib, the more confident OCR reading wins.
+        Add runner(s) to the gallery under their own bib (append only: an existing bib is never
+        relabelled or removed, whatever face or body it resembles). The best OCR confidence per
+        bib is kept for reporting.
 
         Batch mode: pass lists for bib_number, face_embedding and (optionally)
         confidence_info / body_embedding; entries may be None.
@@ -223,23 +240,11 @@ class RunnerGallery:
         return self._add_runner_batch([bib_number], [face_embedding], [confidence_info], [body_embedding])
 
     def _add_runner_batch(self, bib_numbers, face_embeddings, confidence_infos, body_embeddings):
-        # Relabelling uses face matches only: body similarity is not discriminative enough to
-        # justify overriding an OCR-read bib (e.g. teammates in identical shirts).
-        existing = self._match_faces(face_embeddings)
-
-        for bib, face, conf, body, (existing_bib, _) in zip(
-                bib_numbers, face_embeddings, confidence_infos, body_embeddings, existing):
+        for bib, face, conf, body in zip(bib_numbers, face_embeddings, confidence_infos, body_embeddings):
             if face is None and body is None:
                 continue
 
             new_conf = conf.get('bib_ocr', 0.0) if conf else 0.0
-            if existing_bib and existing_bib != bib:
-                existing_conf = self.bib_confidence.get(existing_bib, {}).get('confidence', 0.0)
-                if new_conf > existing_conf:
-                    self._remove_bib(existing_bib)
-                else:
-                    bib = existing_bib
-
             if face is not None:
                 self.gallery.setdefault(bib, []).append(face)
             if body is not None:

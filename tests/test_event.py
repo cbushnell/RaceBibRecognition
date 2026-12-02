@@ -1,4 +1,5 @@
 from collections import Counter
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -97,7 +98,7 @@ def event_processor(records_by_dir):
     proc = BibRecognitionProcessor.__new__(BibRecognitionProcessor)
     proc.__dict__.update(
         monitor=NullMonitor(), stats=Counter(), min_face_confidence=0.5, min_bib_confidence=0.5,
-        min_person_confidence=0.5, bib_range=None, use_reid=False, match_with_reid=False, max_rounds=3,
+        min_person_confidence=0.5, bib_range=None, exclude_bibs=set(), leading_zero_misread=False, use_reid=False, match_with_reid=False, max_rounds=3,
         promote_face_score=0.75, promote_body_score=0.5, use_cache=False, cache_digest='test',
         gallery=RunnerGallery(threshold=0.4))
 
@@ -152,3 +153,50 @@ def test_process_event_new_retags_old_and_offline_pending(tmp_path):
     out = proc.process_event(ev, [a_moved.parent])
     assert out['stats']['relocated'] == 1 and read_keywords(a_moved) == ['client']
     assert ev.pending() == []
+
+
+def test_excluded_bib_is_removed_from_stored_records_without_redetection(tmp_path):
+    emb = np.ones(8, np.float32) / np.sqrt(8)
+    a = jpeg(tmp_path / 'A' / 'a.jpg')
+    b = jpeg(tmp_path / 'A' / 'b.jpg')
+    recs = {str(a.parent.resolve()): [face_record(a.resolve(), emb, bib='2026'), face_record(b.resolve(), emb)]}
+    proc = event_processor(recs)
+    ev = EventStore(tmp_path / 'race.bibevent')
+
+    proc.process_event(ev, [a.parent])
+    assert read_keywords(a) == ['2026'] and read_keywords(b) == ['2026']  # the year seeded a "runner"
+
+    proc.exclude_bibs = {'2026'}
+    out = proc.process_event(ev, [])  # re-match stored records only
+    assert read_keywords(a) == [] and read_keywords(b) == []
+    assert out['stats']['earlier_changed'] == 2
+
+
+def test_sync_crash_keeps_ownership_of_keywords_already_written(tmp_path, monkeypatch):
+    import bib_recognition.processor as processor_mod
+
+    emb = np.ones(8, np.float32) / np.sqrt(8)
+    a, b = jpeg(tmp_path / 'A' / 'a.jpg'), jpeg(tmp_path / 'A' / 'b.jpg')
+    recs = {str(a.parent.resolve()): [face_record(a.resolve(), emb, bib='1234'),
+                                      face_record(b.resolve(), emb, bib='1234')]}
+    proc = event_processor(recs)
+    ev = EventStore(tmp_path / 'race.bibevent')
+
+    calls = []
+
+    def crash_on_second(path, add=(), remove=()):
+        calls.append(path)
+        if len(calls) == 2:
+            raise KeyboardInterrupt  # run killed while writing the second photo
+        return update_bib_keywords(path, add=add, remove=remove)
+
+    monkeypatch.setattr(processor_mod, 'update_bib_keywords', crash_on_second)
+    with pytest.raises(KeyboardInterrupt):
+        proc.process_event(ev, [a.parent])
+    ev.close()  # uncommitted work is lost, as when the process dies
+
+    written = Path(calls[0])
+    ev = EventStore(tmp_path / 'race.bibevent')
+    owned = {Path(r['path']).name: set(r['owned']) for r in ev.photo_rows()}
+    assert read_keywords(written) == ['1234']
+    assert owned[written.name] == {'1234'}  # still ours, so it can be removed later

@@ -1,7 +1,7 @@
 import numpy as np
 
 from bib_recognition.gallery import RunnerGallery
-from bib_recognition.matching import run_match_rounds
+from bib_recognition.matching import resolve_partial_reads, run_match_rounds
 
 DIM = 32
 
@@ -89,7 +89,8 @@ def test_promotion_never_relabels_ocr_bib():
     # A retroactive match promoted with no OCR confidence must not displace bib 100
     g.add_runner(['100'], [unit(4, face, 0.01)], None, [None])
     g.add_runner(['999'], [unit(5, face, 0.01)], None, [None])  # promoted under another bib
-    assert set(g.gallery) == {'100'}
+    assert '100' in g.gallery and len(g.gallery['100']) == 2  # appended, never displaced
+    assert set(g.gallery) == {'100', '999'}  # look-alike kept under its own bib (append only)
 
 
 def test_no_known_runners_is_a_noop():
@@ -97,3 +98,51 @@ def test_no_known_runners_is_a_noop():
     r = runner(face=unit(1))
     assert run_match_rounds([r], g, log=None) == {'rounds': [], 'by_source': {}, 'total': 0}
     assert r['bib_number'] is None
+
+
+def test_partial_read_of_same_runner_is_relabelled_to_full_bib():
+    body = unit(1)
+    full = runner(body=body, bib='3384')
+    part = runner(body=unit(2, body, 0.02), bib='338')       # same runner, bib half hidden
+    other = runner(body=unit(3), bib='38')                   # real short bib on someone else
+    assert resolve_partial_reads([full, part, other], face_threshold=0.4, body_threshold=0.3) == 1
+    assert part['bib_number'] == '3384' and part['partial_read'] == '338'
+    assert other['bib_number'] == '38' and 'partial_read' not in other
+
+
+def test_partial_read_relabel_picks_closest_full_bib_and_ignores_non_substrings():
+    a, b = unit(4), unit(5)
+    runners = [runner(face=a, bib='3109'), runner(face=b, bib='4109'),
+               runner(face=unit(6, b, 0.02), bib='109'), runner(face=unit(7, a, 0.02), bib='3209')]
+    assert resolve_partial_reads(runners, face_threshold=0.4, body_threshold=0.3) == 1
+    assert runners[2]['bib_number'] == '4109'
+    assert runners[3]['bib_number'] == '3209'  # looks like 3109 but "3209" is not part of it
+
+
+def test_final_bibs_drops_relabelled_fragment():
+    from bib_recognition.results import final_bibs
+    result = {'ocr_labels': ['338', '77'], 'associations': [
+        {'bib_number': '3384', 'partial_read': '338', 'confidence': {'is_confident': True}}]}
+    assert final_bibs(result) == {'3384': 'associated', '77': 'ocr'}
+
+
+def test_zero_led_reading_is_resolved_or_dropped_only_when_enabled():
+    body = unit(8)
+    def fresh():
+        return [runner(body=body, bib='3857'), runner(body=unit(9, body, 0.02), bib='0857'),
+                runner(body=unit(10), bib='057')]
+    rs = fresh()
+    assert resolve_partial_reads(rs, 0.4, 0.3) == 0  # off: zero-led readings are left alone
+    assert [r['bib_number'] for r in rs] == ['3857', '0857', '057']
+
+    rs = fresh()
+    assert resolve_partial_reads(rs, 0.4, 0.3, leading_zero_misread=True) == 1
+    assert rs[1]['bib_number'] == '3857' and rs[1]['partial_read'] == '0857'  # same length, same runner
+    assert rs[2]['bib_number'] is None and rs[2]['misread'] == '057'           # no look-alike: dropped
+    assert rs[2]['confidence']['is_confident'] is False
+
+
+def test_zero_led_labels_are_not_tagged_when_enabled():
+    from bib_recognition.results import final_bibs, without_zero_led_labels
+    rec = {'ocr_labels': ['0857', '3857', '7'], 'associations': []}
+    assert final_bibs(without_zero_led_labels(rec)) == {'3857': 'ocr', '7': 'ocr'}

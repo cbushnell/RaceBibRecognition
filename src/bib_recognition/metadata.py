@@ -13,10 +13,89 @@ def _as_text(value):
     return str(value)
 
 
-def read_keywords(image_path):
-    from iptcinfo3 import IPTCInfo
+IPTC_RESOURCE_ID = 0x0404  # Photoshop image resource that holds the IPTC-IIM record
+
+
+def has_iptc_block(image_path):
+    """
+    True if the JPEG has a real IPTC record (a Photoshop 0x0404 resource in an APP13 segment).
+
+    iptcinfo3 falls back to scanning raw bytes for IPTC markers when there is none. In files whose
+    APP13 holds only other resources (e.g. a thumbnail), that scan can pick up image bytes as a
+    bogus dataset, which then breaks saving or gets written back as junk.
+    """
+    with open(image_path, 'rb') as fh:
+        if fh.read(2) != b'\xff\xd8':
+            return False
+        while True:
+            marker = fh.read(2)
+            if len(marker) < 2 or marker[0] != 0xFF or marker[1] in (0xD9, 0xDA):
+                return False
+            length = int.from_bytes(fh.read(2), 'big')
+            body = fh.read(length - 2)
+            if marker[1] == 0xED and body.startswith(b'Photoshop 3.0\x00') and _has_resource(body[14:]):
+                return True
+
+
+def _has_resource(data, resource_id=IPTC_RESOURCE_ID):
+    pos = 0
+    while pos + 12 <= len(data) and data[pos:pos + 4] == b'8BIM':
+        rid = int.from_bytes(data[pos + 4:pos + 6], 'big')
+        name_len = data[pos + 6]
+        pos += 7 + name_len + ((7 + name_len) % 2)  # Pascal name, padded to even length
+        size = int.from_bytes(data[pos:pos + 4], 'big')
+        if rid == resource_id:
+            return True
+        pos += 4 + size + (size % 2)
+    return False
+
+
+MAX_TEXT_DATASET = 2000  # largest IIM record-2 text field (caption/abstract)
+
+
+def _is_junk(value):
+    """A dataset value that is binary data far beyond any IIM text field's size limit."""
+    if not isinstance(value, bytes) or len(value) <= MAX_TEXT_DATASET:
+        return False
+    try:
+        value.decode('utf-8')
+        return False
+    except UnicodeDecodeError:
+        return True
+
+
+def _open_iptc(image_path):
+    """
+    IPTCInfo for a file, ignoring anything iptcinfo3's blind byte scan found outside a real IPTC record.
+
+    Also drops oversized binary datasets: earlier versions wrote such scan junk back into files
+    (sometimes as a caption), so loading and re-saving a file repairs it. Sets info.repaired.
+    """
+    from iptcinfo3 import IPTCData, IPTCInfo, UniqueList
 
     info = IPTCInfo(image_path, force=True)
+    info.repaired = False
+    if str(image_path).lower().endswith(('.jpg', '.jpeg')) and not has_iptc_block(image_path):
+        info._data = IPTCData({'supplemental category': UniqueList(), 'keywords': UniqueList(),
+                               'contact': UniqueList()})
+        info.inp_charset = info.out_charset = None
+    for key in [k for k, v in info._data.items() if _is_junk(v)]:
+        del info._data[key]
+        info.repaired = True
+    return info
+
+
+def repair_iptc(image_path):
+    """Re-save a file whose IPTC record holds junk datasets. Returns True if it was rewritten."""
+    info = _open_iptc(image_path)
+    if not info.repaired:
+        return False
+    info.save()
+    return True
+
+
+def read_keywords(image_path):
+    info = _open_iptc(image_path)
     return [_as_text(k) for k in (info['keywords'] or [])]
 
 
@@ -31,15 +110,13 @@ def update_bib_keywords(image_path, add=(), remove=()):
         or None if the file could not be updated
     """
     try:
-        from iptcinfo3 import IPTCInfo
-
-        info = IPTCInfo(image_path, force=True)
+        info = _open_iptc(image_path)
         existing = [_as_text(k) for k in (info['keywords'] or [])]
         remove = {str(r) for r in remove}
         kept = [k for k in existing if k not in remove]
         removed = sorted({k for k in existing if k in remove})
         added = sorted({str(a) for a in add if a and str(a) not in kept})
-        if not added and not removed:
+        if not added and not removed and not info.repaired:
             return [], []
         info['keywords'] = kept + added
         info.save()
@@ -65,7 +142,6 @@ def write_bib_numbers_to_metadata(image_path, bib_numbers, metadata_field='keywo
         True if successful, False otherwise
     """
     try:
-        from iptcinfo3 import IPTCInfo
         import shutil
 
         # Create backup if requested
@@ -75,7 +151,7 @@ def write_bib_numbers_to_metadata(image_path, bib_numbers, metadata_field='keywo
                 shutil.copy2(image_path, backup_path)
 
         # Load IPTC info
-        info = IPTCInfo(image_path, force=True)
+        info = _open_iptc(image_path)
 
         # Prepare bib numbers as tags
         bib_tags = [str(bib) for bib in bib_numbers if bib]
@@ -123,9 +199,7 @@ def read_bib_numbers_from_metadata(image_path, metadata_field='keywords'):
         List of bib numbers found
     """
     try:
-        from iptcinfo3 import IPTCInfo
-
-        info = IPTCInfo(image_path, force=True)
+        info = _open_iptc(image_path)
 
         field_mapping = {
             'keywords': 'keywords',
